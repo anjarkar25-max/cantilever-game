@@ -1,0 +1,202 @@
+import type { DailyPuzzle, PlacedBlock } from './physics';
+
+export interface GhostBlueprint {
+  username: string;
+  blocks: PlacedBlock[];
+  tiltDeg: number;
+  blockCount: number;
+  overhang: number;
+  elapsedSec: number;
+  score: number;
+  isSeeded?: boolean;
+}
+
+export interface PlayerStreak {
+  current: number;
+  best: number;
+  lastSolvedDate: string | null;
+}
+
+export interface CommunitySummary {
+  totalSolvers: number;
+  precisionLeader: GhostBlueprint | null;
+  wildestOverhang: GhostBlueprint | null;
+  sampleGhosts: GhostBlueprint[];
+}
+
+export interface CommunityRig {
+  id: string;
+  title: string;
+  author: string;
+  pivotX: number;
+  targetSide: 'left' | 'right';
+  targetX: number;
+  fixedLoadX: number;
+  fixedLoadMass: number;
+  verifiedBlocks: PlacedBlock[];
+  verifiedTiltDeg: number;
+  createdAt: string;
+  votes: number;
+  hasVoted?: boolean;
+}
+
+export interface DailyStateResponse {
+  type: 'state';
+  postId: string;
+  dateKey: string;
+  dayNumber: number;
+  title: string;
+  username: string;
+  streak: PlayerStreak;
+  userSolution: GhostBlueprint | null;
+  userPercentile: number | null;
+  community: CommunitySummary;
+  featuredRig: CommunityRig | null;
+}
+
+export interface SubmitSolutionRequest {
+  dateKey: string;
+  blocks: PlacedBlock[];
+  tiltDeg: number;
+  elapsedSec: number;
+}
+
+export interface SubmitSolutionResponse {
+  type: 'submit';
+  verified: boolean;
+  solution: GhostBlueprint;
+  percentile: number;
+  rank: number;
+  streak: PlayerStreak;
+  community: CommunitySummary;
+  flairAwarded?: string;
+}
+
+export interface ShareCommentRequest {
+  dateKey: string;
+  dayNumber: number;
+  title: string;
+  tiltDeg: number;
+  blockCount: number;
+  totalBlocks: number;
+  overhang: number;
+  percentile: number;
+  streak: number;
+  medal?: string;
+}
+
+export interface ShareCommentResponse {
+  type: 'share-comment';
+  ok: boolean;
+  commentId?: string;
+  mode?: 'user' | 'app';
+  message?: string;
+}
+
+export interface ListRigsResponse {
+  type: 'rigs';
+  rigs: CommunityRig[];
+}
+
+export interface CreateRigRequest {
+  title: string;
+  pivotX: number;
+  targetSide: 'left' | 'right';
+  targetX: number;
+  fixedLoadX: number;
+  fixedLoadMass: number;
+  verifiedBlocks: PlacedBlock[];
+  verifiedTiltDeg: number;
+}
+
+export interface CreateRigResponse {
+  type: 'rig-created';
+  ok: boolean;
+  rig?: CommunityRig;
+  message?: string;
+}
+
+export interface VoteRigResponse {
+  type: 'rig-vote';
+  ok: boolean;
+  rigId: string;
+  votes: number;
+  hasVoted: boolean;
+  message?: string;
+}
+
+export type RealtimeSolvePulse = {
+  type: 'solve-pulse';
+  dateKey: string;
+  username: string;
+  tiltDeg: number;
+  totalSolvers: number;
+};
+
+export function shiftDateKey(dateKey: string, offsetDays: number): string {
+  const parts = dateKey.split('-').map(Number);
+  const utc = new Date(
+    Date.UTC(parts[0] ?? 2026, (parts[1] ?? 11) - 1, (parts[2] ?? 19) + offsetDays)
+  );
+  const y = utc.getUTCFullYear();
+  const m = String(utc.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(utc.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function promotedRigToPuzzle(
+  rig: CommunityRig,
+  dateKey: string,
+  dayNumber: number
+): DailyPuzzle {
+  return {
+    dateKey,
+    dayNumber,
+    title: rig.title,
+    beamHalfLength: 5.0,
+    beamMass: 2.0,
+    pivotX: rig.pivotX,
+    targetSide: rig.targetSide,
+    targetX: rig.targetX,
+    fixedLoads: [
+      {
+        id: 'pier-1',
+        x: rig.fixedLoadX,
+        width: 0.95,
+        height: 0.62,
+        mass: rig.fixedLoadMass,
+        label: `${rig.fixedLoadMass.toFixed(1)}kg`,
+      },
+    ],
+    inventory: [
+      { id: 'blk-1', material: 'cedar' },
+      { id: 'blk-2', material: 'brass' },
+      { id: 'blk-3', material: 'iron' },
+      { id: 'blk-4', material: 'rubber' },
+      { id: 'blk-5', material: 'lead' },
+    ],
+    parBlocks: 3,
+    referenceSolution: rig.verifiedBlocks,
+    modifierLabel: `COMMUNITY PICK · u/${rig.author}`,
+  };
+}
+
+// Preserved starter types so unused template hooks stay type-safe
+export type InitResponse = {
+  type: 'init';
+  postId: string;
+  count: number;
+  username: string;
+};
+
+export type IncrementResponse = {
+  type: 'increment';
+  postId: string;
+  count: number;
+};
+
+export type DecrementResponse = {
+  type: 'decrement';
+  postId: string;
+  count: number;
+};
