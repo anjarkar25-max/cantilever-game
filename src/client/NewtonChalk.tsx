@@ -594,7 +594,8 @@ export function NewtonIntroModal({
   onAccept: () => void;
 }): React.JSX.Element {
   const fullLine = getNewtonChallengeLine(puzzle);
-  const [typedCount, setTypedCount] = useState(0);
+  const [typed, setTyped] = useState<{ text: string; count: number }>({ text: '', count: 0 });
+  const typedCount = typed.text === fullLine ? typed.count : 0;
   const [inspectedFact, setInspectedFact] = useState<string>(
     'HOVER OVER NEWTON TO INSPECT HIS BIOGRAPHY & LAWS'
   );
@@ -609,11 +610,10 @@ export function NewtonIntroModal({
 
   // Typewriter voice effect for Newton's challenge quote
   useEffect(() => {
-    setTypedCount(0);
     let idx = 0;
     const timer = window.setInterval(() => {
       idx += 1;
-      setTypedCount(idx);
+      setTyped({ text: fullLine, count: idx });
       if (idx % 2 === 1) {
         soundEngine.playChalkVoice(idx);
       }
@@ -900,15 +900,18 @@ export function NewtonCornerQuip({
   visible: boolean;
   onToggle: () => void;
 }): React.JSX.Element {
-  const [typedCount, setTypedCount] = useState(line.length);
+  const [typed, setTyped] = useState<{ text: string; count: number }>({
+    text: line,
+    count: line.length,
+  });
+  const typedCount = typed.text === line ? typed.count : 0;
 
   useEffect(() => {
     if (!visible || !line) return;
-    setTypedCount(0);
     let idx = 0;
     const timer = window.setInterval(() => {
       idx += 1;
-      setTypedCount(idx);
+      setTyped({ text: line, count: idx });
       if (idx % 3 === 1) {
         soundEngine.playChalkVoice(idx);
       }
@@ -916,7 +919,11 @@ export function NewtonCornerQuip({
         window.clearInterval(timer);
       }
     }, 20);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      // Rewind so the next reveal starts from an empty line
+      setTyped({ text: line, count: 0 });
+    };
   }, [line, visible]);
 
   return (

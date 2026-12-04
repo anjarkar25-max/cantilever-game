@@ -2,7 +2,15 @@ import './index.css';
 
 import { telemetry } from '@devvit/analytics/client/reddit';
 import { connectRealtime, context } from '@devvit/web/client';
-import React, { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  StrictMode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   type CommunityInsight,
@@ -421,7 +429,7 @@ function CantileverGame(): React.JSX.Element {
   const duelFoeNameRef = useRef<string | null>(null);
   const dragLiftRef = useRef<number>(0);
   const dayOffsetRef = useRef<number>(0);
-  const startTimeRef = useRef<number>(Date.now());
+  const startTimeRef = useRef<number>(0);
   const winTriggeredRef = useRef<boolean>(false);
   const awaitingOptimizeMoveRef = useRef<boolean>(false);
   const firstBlockTelemetryRef = useRef<boolean>(false);
@@ -439,14 +447,17 @@ function CantileverGame(): React.JSX.Element {
   const lastWarnSigRef = useRef<string>('');
   const lastBrakeSigRef = useRef<string>('');
 
-  placedRef.current = placed;
-  puzzleRef.current = puzzle;
-  playModeRef.current = playMode;
-  dayOffsetRef.current = dayOffset;
-  draggingIdRef.current = drag?.blockId ?? null;
-  introOpenRef.current = showNewtonIntro;
-  replayActiveRef.current = replayActive;
-  duelActiveRef.current = duelActive;
+  // Mirror latest render values into refs for the rAF loop and pointer handlers
+  useLayoutEffect(() => {
+    placedRef.current = placed;
+    puzzleRef.current = puzzle;
+    playModeRef.current = playMode;
+    dayOffsetRef.current = dayOffset;
+    draggingIdRef.current = drag?.blockId ?? null;
+    introOpenRef.current = showNewtonIntro;
+    replayActiveRef.current = replayActive;
+    duelActiveRef.current = duelActive;
+  });
 
   const clearReplayTimers = useCallback(() => {
     for (const tid of replayTimersRef.current) {
@@ -527,6 +538,8 @@ function CantileverGame(): React.JSX.Element {
   useEffect(() => {
     let active = true;
     clearReplayTimers();
+    // Intentional reset: switching puzzle/mode must clear all per-rig play state in one pass.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setReplayActive(false);
     replayActiveRef.current = false;
     setReplayDone(false);
