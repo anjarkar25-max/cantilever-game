@@ -1,22 +1,28 @@
 import './index.css';
 
 import { telemetry } from '@devvit/analytics/client/reddit';
-import { connectRealtime } from '@devvit/web/client';
+import { connectRealtime, context } from '@devvit/web/client';
 import React, { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
+  type CommunityInsight,
   type CommunityRig,
   type CommunitySummary,
   type CreateRigResponse,
   type DailyStateResponse,
   type GhostBlueprint,
+  getPunchTier,
   type ListRigsResponse,
+  type NextRigPreview,
   type PlayerStreak,
+  type PunchCardSlot,
+  type PunchTier,
   promotedRigToPuzzle,
   type RealtimeSolvePulse,
   type ShareCommentResponse,
   shiftDateKey,
   type SubmitSolutionResponse,
+  type SubscribeResponse,
   type VoteRigResponse,
 } from '../shared/api';
 import {
@@ -143,6 +149,137 @@ function customConfigToPuzzle(
   };
 }
 
+function formatCountdown(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = String(Math.floor(total / 3600)).padStart(2, '0');
+  const m = String(Math.floor((total % 3600) / 60)).padStart(2, '0');
+  const s = String(total % 60).padStart(2, '0');
+  return `${h}:${m}:${s}`;
+}
+
+const PUNCH_TIER_LABEL: Record<PunchTier, string> = {
+  gold: 'GOLD',
+  silver: 'SILVER',
+  pass: 'PASS',
+  none: 'NO SOLVE',
+};
+
+function PunchStamp({ tier }: { tier: PunchTier }): React.JSX.Element {
+  const base: React.CSSProperties = {
+    width: 22,
+    height: 22,
+    borderRadius: '9999px',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    fontSize: 11,
+    fontWeight: 800,
+  };
+  if (tier === 'gold') {
+    return (
+      <span
+        style={{
+          ...base,
+          background: 'radial-gradient(circle at 32% 28%, #fff1b8 0%, #e0b04f 42%, #8a5a0b 100%)',
+          boxShadow: '0 1px 2px rgba(0,0,0,0.45), inset 0 0 0 1px rgba(255,236,170,0.55)',
+          color: '#4a2f05',
+        }}
+      >
+        ★
+      </span>
+    );
+  }
+  if (tier === 'silver') {
+    return (
+      <span
+        style={{
+          ...base,
+          border: '2.5px solid #c3cbd6',
+          boxShadow: '0 0 0 1px rgba(80,92,108,0.55), inset 0 0 0 1px rgba(255,255,255,0.35)',
+        }}
+      />
+    );
+  }
+  if (tier === 'pass') {
+    return (
+      <span
+        style={{
+          ...base,
+          width: 12,
+          height: 12,
+          backgroundColor: 'var(--accent-brass)',
+          opacity: 0.65,
+        }}
+      />
+    );
+  }
+  return (
+    <span
+      style={{
+        ...base,
+        width: 10,
+        height: 10,
+        border: '1px solid currentColor',
+        opacity: 0.25,
+      }}
+    />
+  );
+}
+
+function PunchCardStrip({ slots }: { slots: PunchCardSlot[] }): React.JSX.Element {
+  return (
+    <div
+      className="mb-2.5 rounded border px-2 py-1.5"
+      style={{ borderColor: 'var(--accent-brass)' }}
+      aria-label="7-day engineer's punch card"
+    >
+      <div className="tabular-mono mb-1 flex items-center justify-between text-[9px] tracking-[0.16em] opacity-70">
+        <span>ENGINEER'S PUNCH CARD</span>
+        <span>
+          {slots.filter((s) => s.tier === 'gold').length}★ ·{' '}
+          {slots.filter((s) => s.tier === 'silver').length}○
+        </span>
+      </div>
+      <div className="flex items-end justify-between gap-1">
+        {slots.map((slot, i) => {
+          const isToday = i === slots.length - 1;
+          return (
+            <div
+              key={slot.dateKey}
+              className="flex flex-1 flex-col items-center gap-1"
+              title={`${slot.dateKey} · ${PUNCH_TIER_LABEL[slot.tier]}`}
+            >
+              <div className="flex h-6 w-full items-center justify-center">
+                <PunchStamp tier={slot.tier} />
+              </div>
+              <span
+                className="tabular-mono text-[8px] font-semibold"
+                style={{ color: isToday ? 'var(--accent-brass)' : undefined, opacity: isToday ? 1 : 0.6 }}
+              >
+                {isToday ? 'TODAY' : `D-${slots.length - 1 - i}`}
+              </span>
+            </div>
+          );
+        })}
+        <div className="flex flex-1 flex-col items-center gap-1" title="Tomorrow's slot">
+          <div className="flex h-6 w-full items-center justify-center">
+            <span
+              style={{
+                width: 20,
+                height: 20,
+                borderRadius: '9999px',
+                border: '1.5px dashed var(--accent-brass)',
+                opacity: 0.7,
+              }}
+            />
+          </div>
+          <span className="tabular-mono text-[8px] font-semibold opacity-60">NEXT</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function CantileverGame(): React.JSX.Element {
   const [baseDateKey, setBaseDateKey] = useState<string>(() => getUtcDateKey(0));
   const [featuredDailyRig, setFeaturedDailyRig] = useState<CommunityRig | null>(null);
@@ -244,6 +381,17 @@ function CantileverGame(): React.JSX.Element {
   const [shareNote, setShareNote] = useState<string | null>(null);
   const [livePulseText, setLivePulseText] = useState<string | null>(null);
 
+  // v0.0.20: duel any architect, punch card, next-rig teaser, community insight
+  const [duelTarget, setDuelTarget] = useState<GhostBlueprint | null>(null);
+  const [duelVictory, setDuelVictory] = useState<{ username: string; delta: number } | null>(null);
+  const [leaderboardOpen, setLeaderboardOpen] = useState(false);
+  const [nextRig, setNextRig] = useState<NextRigPreview | null>(null);
+  const [punchCard, setPunchCard] = useState<PunchCardSlot[]>([]);
+  const [insight, setInsight] = useState<CommunityInsight | null>(null);
+  const [heatmapOn, setHeatmapOn] = useState(false);
+  const [joinStatus, setJoinStatus] = useState<'idle' | 'joining' | 'joined' | 'error'>('idle');
+  const [nowMs, setNowMs] = useState<number>(0);
+
   // Creator Studio state
   const [studioOpen, setStudioOpen] = useState(false);
   const [studioTab, setStudioTab] = useState<StudioTab>('browse');
@@ -265,6 +413,8 @@ function CantileverGame(): React.JSX.Element {
   const duelActiveRef = useRef<boolean>(false);
   const duelLeadRef = useRef<boolean>(false);
   const leaderTiltRef = useRef<number | null>(null);
+  const duelFoeNameRef = useRef<string | null>(null);
+  const dayOffsetRef = useRef<number>(0);
   const startTimeRef = useRef<number>(Date.now());
   const winTriggeredRef = useRef<boolean>(false);
   const awaitingOptimizeMoveRef = useRef<boolean>(false);
@@ -286,11 +436,11 @@ function CantileverGame(): React.JSX.Element {
   placedRef.current = placed;
   puzzleRef.current = puzzle;
   playModeRef.current = playMode;
+  dayOffsetRef.current = dayOffset;
   draggingIdRef.current = drag?.blockId ?? null;
   introOpenRef.current = showNewtonIntro;
   replayActiveRef.current = replayActive;
   duelActiveRef.current = duelActive;
-  leaderTiltRef.current = community?.precisionLeader?.tiltDeg ?? null;
 
   const clearReplayTimers = useCallback(() => {
     for (const tid of replayTimersRef.current) {
@@ -332,6 +482,17 @@ function CantileverGame(): React.JSX.Element {
     }
   }, []);
 
+  // Live 1Hz clock for the "next rig unlocks in" countdown while the receipt is open
+  useEffect(() => {
+    if (!showReceipt || !nextRig) return;
+    const first = window.setTimeout(() => setNowMs(Date.now()), 0);
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(id);
+    };
+  }, [showReceipt, nextRig]);
+
   // Signal Devvit Journeys App Ready once on boot
   useEffect(() => {
     void telemetry.appReady().catch(() => {});
@@ -366,6 +527,10 @@ function CantileverGame(): React.JSX.Element {
     setDuelActive(false);
     duelActiveRef.current = false;
     duelLeadRef.current = false;
+    setDuelTarget(null);
+    setDuelVictory(null);
+    setLeaderboardOpen(false);
+    setHeatmapOn(false);
 
     setPlaced([]);
     setSelectedBlockId(null);
@@ -429,6 +594,11 @@ function CantileverGame(): React.JSX.Element {
           }
           setCommunity(data.community);
           setStreak(data.streak);
+          if (dayOffset === 0) {
+            setNextRig(data.nextRigPreview ?? null);
+            setPunchCard(data.punchCard ?? []);
+          }
+          setInsight(data.insight ?? null);
           if (data.userSolution) {
             setPercentile(data.userPercentile ?? null);
           }
@@ -530,6 +700,8 @@ function CantileverGame(): React.JSX.Element {
           setStreak(data.streak);
           setCommunity(data.community);
           setFlairAwarded(data.flairAwarded ?? null);
+          if (data.punchCard && dayOffsetRef.current === 0) setPunchCard(data.punchCard);
+          if (data.insight) setInsight(data.insight);
           setGhostMode('all');
 
           void telemetry
@@ -574,6 +746,7 @@ function CantileverGame(): React.JSX.Element {
     setOptimizeLeaderVisible(false);
     setDuelActive(false);
     duelActiveRef.current = false;
+    setDuelTarget(null);
     setAwaitingOptimizeMove(false);
     awaitingOptimizeMoveRef.current = false;
     setSelectedBlockId(null);
@@ -658,6 +831,8 @@ function CantileverGame(): React.JSX.Element {
         setDuelActive(true);
         duelActiveRef.current = true;
         duelLeadRef.current = false;
+        setDuelTarget(null);
+        setDuelVictory(null);
         setOptimizeLeaderVisible(Boolean(community?.precisionLeader));
         setPhysics((prev) => ({
           ...prev,
@@ -862,6 +1037,17 @@ function CantileverGame(): React.JSX.Element {
                 });
 
                 soundEngine.playTumble(item.block.material);
+                if (playModeRef.current === 'daily') {
+                  // Fire-and-forget community "where Redditors failed" telemetry
+                  void fetch('/api/telemetry/tip', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      dayKey: curPuzzle.dateKey,
+                      side: item.dir > 0 ? 'right' : 'left',
+                    }),
+                  }).catch(() => {});
+                }
                 setSelectedBlockId((sel) => (sel === item.block.blockId ? null : sel));
               }
 
@@ -927,6 +1113,13 @@ function CantileverGame(): React.JSX.Element {
             speakNewton(getNewtonWinLine(lockedTilt, medal.tier), 'impressed', 6500);
             setShowReceipt(true);
             setOptimizeLeaderVisible(false);
+            const foeTilt = leaderTiltRef.current;
+            const foeName = duelFoeNameRef.current;
+            if (duelActiveRef.current && foeTilt !== null && foeName && lockedTilt < foeTilt) {
+              setDuelVictory({ username: foeName, delta: Number((foeTilt - lockedTilt).toFixed(2)) });
+            } else {
+              setDuelVictory(null);
+            }
             setDuelActive(false);
             duelActiveRef.current = false;
             void submitVerifiedSolution(placedRef.current, lockedTilt, duration);
@@ -1169,6 +1362,8 @@ function CantileverGame(): React.JSX.Element {
     setDuelActive(false);
     duelActiveRef.current = false;
     duelLeadRef.current = false;
+    setDuelTarget(null);
+    setDuelVictory(null);
 
     setPlaced([]);
     setSelectedBlockId(null);
@@ -1197,16 +1392,19 @@ function CantileverGame(): React.JSX.Element {
     setPhysics(createInitialPhysicsState(puzzle));
   };
 
-  const handleOptimize = () => {
+  const beginDuel = (target: GhostBlueprint | null) => {
     setShowReceipt(false);
     setCertifiedTiltDeg(null);
     setShareStatus('idle');
     setShareNote(null);
+    setDuelVictory(null);
+    setDuelTarget(target);
+    setLeaderboardOpen(false);
     winTriggeredRef.current = false;
     lastHoldStepRef.current = -1;
     awaitingOptimizeMoveRef.current = true;
     setAwaitingOptimizeMove(true);
-    const hasDailyLeader = playMode === 'daily' && Boolean(community?.precisionLeader);
+    const hasDailyLeader = playMode === 'daily' && Boolean(target ?? community?.precisionLeader);
     setDuelActive(hasDailyLeader);
     duelActiveRef.current = hasDailyLeader;
     duelLeadRef.current = false;
@@ -1222,8 +1420,31 @@ function CantileverGame(): React.JSX.Element {
     setSelectedBlockId(brassBlock?.blockId ?? fallbackBlock?.blockId ?? null);
 
     void telemetry
-      .interaction({ action: 'optimize_retry', actionDetails: puzzle.dateKey })
+      .interaction({
+        action: target ? 'duel_architect' : 'optimize_retry',
+        actionDetails: target ? target.username : puzzle.dateKey,
+      })
       .catch(() => {});
+  };
+
+  const handleOptimize = () => beginDuel(null);
+
+  const handleJoinSubreddit = async () => {
+    if (joinStatus === 'joining' || joinStatus === 'joined') return;
+    setJoinStatus('joining');
+    try {
+      const res = await fetch('/api/subscribe', { method: 'POST' });
+      const data = res.ok ? ((await res.json()) as SubscribeResponse) : null;
+      if (data?.subscribed) {
+        setJoinStatus('joined');
+        soundEngine.playNudge(true);
+        void telemetry.interaction({ action: 'subscribe_subreddit' }).catch(() => {});
+      } else {
+        setJoinStatus('error');
+      }
+    } catch {
+      setJoinStatus('error');
+    }
   };
 
   const handleShareComment = async () => {
@@ -1252,6 +1473,7 @@ function CantileverGame(): React.JSX.Element {
           percentile: percentile ?? 15,
           streak: Math.max(1, streak.current),
           medal: currentMedal,
+          ...(duelVictory ? { duelVictory } : {}),
         }),
       });
       const data = (await res.json()) as ShareCommentResponse;
@@ -1373,29 +1595,50 @@ function CantileverGame(): React.JSX.Element {
     !physics.targetReached;
 
   const leader = community?.precisionLeader ?? null;
+  // Duel opponent: any chosen architect, otherwise the #1 precision leader
+  const duelFoe = duelTarget ?? leader;
+  const duelFoeIsLeader = Boolean(duelFoe && leader && duelFoe.username === leader.username);
+  const duelFoeTilt = duelFoe?.tiltDeg ?? null;
+  const duelFoeName = duelFoe?.username ?? null;
+  useEffect(() => {
+    leaderTiltRef.current = duelFoeTilt;
+    duelFoeNameRef.current = duelFoeName;
+  }, [duelFoeTilt, duelFoeName]);
   const showDuelBar =
-    duelActive && playMode === 'daily' && Boolean(leader) && !physics.isSolved && !replayActive;
+    duelActive && playMode === 'daily' && Boolean(duelFoe) && !physics.isSolved && !replayActive;
   const beatingLeaderNow = Boolean(
     showDuelBar &&
-      leader &&
+      duelFoe &&
       physics.targetReached &&
       physics.equilibriumSeconds >= 0.35 &&
       Math.abs(physics.angularVelDeg) <= 1.2 &&
       (!puzzle.ballast || Math.abs(physics.ballastVel) <= 0.55) &&
-      absTilt < leader.tiltDeg &&
+      absTilt < duelFoe.tiltDeg &&
       !awaitingOptimizeMove
   );
-  const duelProgressPct = leader
+  const duelProgressPct = duelFoe
     ? Math.max(
         5,
         Math.min(
           100,
           Math.round(
-            (1 - Math.max(0, absTilt - leader.tiltDeg) / Math.max(0.4, 2.0 - leader.tiltDeg)) * 100
+            (1 - Math.max(0, absTilt - duelFoe.tiltDeg) / Math.max(0.4, 2.0 - duelFoe.tiltDeg)) *
+              100
           )
         )
       )
     : 0;
+
+  const subredditLabel =
+    (context as { subredditName?: string }).subredditName ?? 'CantileverGame';
+  const punchSlots: PunchCardSlot[] =
+    punchCard.length === 0 || !physics.isSolved
+      ? punchCard
+      : punchCard.map((slot, i) =>
+          i === punchCard.length - 1 && slot.tier === 'none'
+            ? { ...slot, tier: getPunchTier(receiptTilt) }
+            : slot
+        );
 
   const tiltStatusColor = isDeadLevel
     ? 'var(--accent-gold)'
@@ -1408,7 +1651,8 @@ function CantileverGame(): React.JSX.Element {
   const activeGhosts = useMemo<GhostBlueprint[]>(() => {
     if (playMode !== 'daily' || !community || replayActive) return [];
     if (!physics.isSolved) {
-      return optimizeLeaderVisible && community.precisionLeader ? [community.precisionLeader] : [];
+      const foe = duelTarget ?? community.precisionLeader;
+      return optimizeLeaderVisible && foe ? [foe] : [];
     }
     if (ghostMode === 'off') return [];
     if (ghostMode === 'precision') {
@@ -1418,7 +1662,15 @@ function CantileverGame(): React.JSX.Element {
       return community.wildestOverhang ? [community.wildestOverhang] : [];
     }
     return community.sampleGhosts;
-  }, [community, ghostMode, physics.isSolved, playMode, optimizeLeaderVisible, replayActive]);
+  }, [
+    community,
+    ghostMode,
+    physics.isSolved,
+    playMode,
+    optimizeLeaderVisible,
+    replayActive,
+    duelTarget,
+  ]);
 
   const beamLeftPx = -puzzle.beamHalfLength * PX_PER_M;
   const beamWidthPx = puzzle.beamHalfLength * 2 * PX_PER_M;
@@ -1698,7 +1950,7 @@ function CantileverGame(): React.JSX.Element {
         )}
 
         {/* Sprint F: Live Head-to-Head Duel Meter (Optimize Mode) */}
-        {showDuelBar && leader && !tumbleToast && !levelMissingTarget && (
+        {showDuelBar && duelFoe && !tumbleToast && !levelMissingTarget && (
           <div
             className="tabular-mono absolute top-14 left-1/2 z-10 w-[92%] max-w-md -translate-x-1/2 rounded-lg border-2 px-3 py-1.5 text-[10px] shadow-md transition sm:top-2.5"
             style={{
@@ -1709,7 +1961,8 @@ function CantileverGame(): React.JSX.Element {
           >
             <div className="flex items-center justify-between gap-2 font-bold">
               <span style={{ color: 'var(--accent-emerald)' }}>
-                #1 u/{leader.username} · {leader.tiltDeg.toFixed(2)}°
+                {duelFoeIsLeader && !duelTarget ? '#1 ' : 'DUEL '}u/{duelFoe.username} ·{' '}
+                {duelFoe.tiltDeg.toFixed(2)}°
               </span>
               <span
                 className={beatingLeaderNow ? 'target-pulse' : undefined}
@@ -1718,10 +1971,10 @@ function CantileverGame(): React.JSX.Element {
                 }}
               >
                 {beatingLeaderNow
-                  ? `⚡ BEATING #1 (${absTilt.toFixed(2)}°) · HOLD!`
+                  ? `⚡ BEATING ${duelFoeIsLeader && !duelTarget ? '#1' : `u/${duelFoe.username}`} (${absTilt.toFixed(2)}°) · HOLD!`
                   : awaitingOptimizeMove
                     ? 'NUDGE TO START DUEL'
-                    : `YOU ${absTilt.toFixed(2)}° (${(absTilt - leader.tiltDeg) >= 0 ? '+' : ''}${(absTilt - leader.tiltDeg).toFixed(2)}°)`}
+                    : `YOU ${absTilt.toFixed(2)}° (${(absTilt - duelFoe.tiltDeg) >= 0 ? '+' : ''}${(absTilt - duelFoe.tiltDeg).toFixed(2)}°)`}
               </span>
             </div>
 
@@ -1744,14 +1997,16 @@ function CantileverGame(): React.JSX.Element {
               >
                 {optimizeLeaderVisible ? 'HIDE GHOST' : 'GHOST'}
               </button>
-              <button
-                type="button"
-                onClick={startLeaderReplay}
-                className="cursor-pointer rounded border px-1.5 py-0.5 text-[9px] font-bold transition hover:opacity-90"
-                style={{ borderColor: 'var(--accent-emerald)', color: 'var(--accent-emerald)' }}
-              >
-                ▶ WATCH #1
-              </button>
+              {duelFoeIsLeader && (
+                <button
+                  type="button"
+                  onClick={startLeaderReplay}
+                  className="cursor-pointer rounded border px-1.5 py-0.5 text-[9px] font-bold transition hover:opacity-90"
+                  style={{ borderColor: 'var(--accent-emerald)', color: 'var(--accent-emerald)' }}
+                >
+                  ▶ WATCH #1
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -1848,6 +2103,7 @@ function CantileverGame(): React.JSX.Element {
 
         {/* Ghost Blueprint Overlay & Replay Toolbar (Unlocks on Daily Solve) */}
         {physics.isSolved && !replayActive && playMode === 'daily' && community && (
+          <>
           <div
             className="tabular-mono absolute top-14 left-1/2 z-10 flex max-w-[94%] -translate-x-1/2 flex-wrap items-center justify-center gap-1 rounded-md border border-current/20 p-1 text-[9.5px] shadow-sm sm:top-2.5 sm:text-[10px]"
             style={{ backgroundColor: 'var(--paper-surface)' }}
@@ -1902,7 +2158,39 @@ function CantileverGame(): React.JSX.Element {
                 </button>
               );
             })}
+            {insight && insight.density.some((d) => d > 0) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setHeatmapOn((v) => !v);
+                  void telemetry
+                    .interaction({ action: 'heatmap_toggle', actionDetails: String(!heatmapOn) })
+                    .catch(() => {});
+                }}
+                className="cursor-pointer rounded border px-2 py-1 font-semibold transition"
+                style={{
+                  borderColor: 'var(--accent-brass)',
+                  backgroundColor: heatmapOn ? 'var(--accent-brass)' : 'transparent',
+                  color: heatmapOn ? '#FFFFFF' : 'var(--accent-brass)',
+                }}
+              >
+                HEATMAP
+              </button>
+            )}
           </div>
+          {insight && insight.tipSide && insight.totalTips > 0 && (
+            <div
+              className="tabular-mono pointer-events-none absolute top-[5.9rem] left-1/2 z-10 max-w-[94%] -translate-x-1/2 truncate rounded-full border px-3 py-0.5 text-[9.5px] shadow-sm sm:top-11 sm:text-[10px]"
+              style={{
+                backgroundColor: 'var(--paper-surface)',
+                borderColor: 'var(--accent-brass)',
+                color: 'var(--accent-brass)',
+              }}
+            >
+              {insight.tipPct}% of tips went {insight.tipSide} before architects found equilibrium
+            </div>
+          )}
+          </>
         )}
 
         <svg
@@ -2306,6 +2594,51 @@ function CantileverGame(): React.JSX.Element {
                 points={`${physics.centerOfMassX * PX_PER_M},${puzzle.ballast ? 25 : 10} ${physics.centerOfMassX * PX_PER_M - 5},${puzzle.ballast ? 33 : 18} ${physics.centerOfMassX * PX_PER_M + 5},${puzzle.ballast ? 33 : 18}`}
                 fill={tiltStatusColor}
               />
+
+              {/* Community Mass Heatmap (brass density strip under the beam) */}
+              {heatmapOn &&
+                insight &&
+                physics.isSolved &&
+                !replayActive &&
+                playMode === 'daily' && (
+                  <g pointerEvents="none">
+                    {insight.density.map((d, i) => {
+                      const binPx = ((insight.maxX - insight.minX) / insight.density.length) * PX_PER_M;
+                      return (
+                        <rect
+                          key={`heat-${i}`}
+                          x={insight.minX * PX_PER_M + i * binPx}
+                          y={BEAM_THICKNESS_PX / 2 + 3}
+                          width={binPx + 0.5}
+                          height={9}
+                          fill="var(--accent-brass)"
+                          fillOpacity={d <= 0 ? 0 : 0.1 + d * 0.62}
+                        />
+                      );
+                    })}
+                    <rect
+                      x={insight.minX * PX_PER_M}
+                      y={BEAM_THICKNESS_PX / 2 + 3}
+                      width={(insight.maxX - insight.minX) * PX_PER_M}
+                      height={9}
+                      fill="none"
+                      stroke="var(--accent-brass)"
+                      strokeOpacity={0.45}
+                      strokeWidth={0.8}
+                    />
+                    <text
+                      x={0}
+                      y={BEAM_THICKNESS_PX / 2 + 23}
+                      textAnchor="middle"
+                      fill="var(--accent-brass)"
+                      fontSize={8}
+                      fontWeight={700}
+                      className="tabular-mono"
+                    >
+                      COMMUNITY MASS DENSITY
+                    </text>
+                  </g>
+                )}
 
               {/* Translucent Community Ghost Blueprint Overlays */}
               {activeGhosts.length > 0 && (
@@ -2819,7 +3152,7 @@ function CantileverGame(): React.JSX.Element {
         {showReceipt && (
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
             <div
-              className="w-full max-w-sm rounded-lg border border-current/25 p-5 shadow-2xl"
+              className="max-h-full w-full max-w-sm overflow-y-auto rounded-lg border border-current/25 p-5 shadow-2xl"
               style={{ backgroundColor: 'var(--paper-bg)', color: 'var(--ink-primary)' }}
             >
               {playMode === 'creator-test' ? (
@@ -2983,6 +3316,63 @@ function CantileverGame(): React.JSX.Element {
                     </div>
                   )}
 
+                  {playMode === 'daily' && duelVictory && (
+                    <div
+                      className="stamp-slam tabular-mono mb-2.5 rounded border-2 px-2.5 py-1.5 text-center text-[11px] font-bold tracking-wide"
+                      style={{
+                        borderColor: 'var(--accent-gold)',
+                        color: 'var(--accent-gold)',
+                        backgroundColor: 'var(--paper-surface)',
+                      }}
+                    >
+                      ⚔️ VICTORY OVER u/{duelVictory.username} (-{duelVictory.delta.toFixed(2)}°)
+                    </div>
+                  )}
+
+                  {playMode === 'daily' && dayOffset === 0 && punchSlots.length > 0 && (
+                    <PunchCardStrip slots={punchSlots} />
+                  )}
+
+                  {playMode === 'daily' && dayOffset === 0 && nextRig && (
+                    <div
+                      className="tabular-mono mb-2.5 flex flex-col gap-1.5 rounded border border-current/15 px-2 py-1.5 text-[10px]"
+                      style={{ backgroundColor: 'var(--paper-surface)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="min-w-0 truncate font-semibold opacity-90">
+                          NEXT RIG: {nextRig.mechanic} · UNLOCKS IN{' '}
+                          <span style={{ color: 'var(--accent-brass)' }}>
+                            {nowMs === 0 ? '--:--:--' : formatCountdown(nextRig.nextUtcResetMs - nowMs)}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          disabled={joinStatus === 'joining' || joinStatus === 'joined'}
+                          onClick={() => void handleJoinSubreddit()}
+                          className="shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[10px] font-bold transition hover:opacity-90 disabled:cursor-default"
+                          style={{
+                            borderColor:
+                              joinStatus === 'joined'
+                                ? 'var(--accent-emerald)'
+                                : 'var(--accent-brass)',
+                            color:
+                              joinStatus === 'joined'
+                                ? 'var(--accent-emerald)'
+                                : 'var(--accent-brass)',
+                          }}
+                        >
+                          {joinStatus === 'joined'
+                            ? '✓ JOINED'
+                            : joinStatus === 'joining'
+                              ? 'JOINING...'
+                              : joinStatus === 'error'
+                                ? 'RETRY JOIN'
+                                : `+ JOIN r/${subredditLabel}`}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {playMode === 'daily' && (
                     <>
                       <button
@@ -3024,6 +3414,54 @@ function CantileverGame(): React.JSX.Element {
                         </button>
                       )}
                     </>
+                  )}
+
+                  {playMode === 'daily' && community && community.sampleGhosts.length > 0 && (
+                    <div className="mb-2">
+                      <button
+                        type="button"
+                        onClick={() => setLeaderboardOpen((v) => !v)}
+                        className="tabular-mono flex w-full cursor-pointer items-center justify-between rounded border border-current/20 px-2.5 py-1.5 text-[10.5px] font-bold tracking-[0.08em] transition hover:bg-current/10"
+                        aria-expanded={leaderboardOpen}
+                      >
+                        <span>⚔️ DUEL AN ARCHITECT</span>
+                        <span className="opacity-70">{leaderboardOpen ? '▴' : '▾'}</span>
+                      </button>
+                      {leaderboardOpen && (
+                        <ul className="mt-1 max-h-36 overflow-y-auto rounded border border-current/15">
+                          {community.sampleGhosts.map((ghost, idx) => {
+                            const isSelf =
+                              Boolean(context.username) &&
+                              ghost.username.toLowerCase() === context.username?.toLowerCase();
+                            return (
+                              <li key={ghost.username} className="border-b border-current/10 last:border-b-0">
+                                <button
+                                  type="button"
+                                  disabled={isSelf}
+                                  onClick={() => beginDuel(ghost)}
+                                  title={isSelf ? 'This is you' : `Duel u/${ghost.username}`}
+                                  className="tabular-mono group flex w-full cursor-pointer items-center gap-2 px-2.5 py-1 text-left text-[10.5px] transition hover:bg-current/10 disabled:cursor-default disabled:hover:bg-transparent"
+                                >
+                                  <span className="w-5 opacity-60">#{idx + 1}</span>
+                                  <span className="min-w-0 flex-1 truncate font-semibold">
+                                    u/{ghost.username}
+                                  </span>
+                                  <span style={{ color: 'var(--accent-emerald)' }}>
+                                    {ghost.tiltDeg.toFixed(2)}°
+                                  </span>
+                                  <span
+                                    className="w-14 text-right text-[9.5px] font-bold opacity-55 transition group-hover:opacity-100"
+                                    style={{ color: 'var(--accent-brass)' }}
+                                  >
+                                    {isSelf ? 'YOU' : '⚔️ DUEL'}
+                                  </span>
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
                   )}
 
                   <div className="flex gap-2">

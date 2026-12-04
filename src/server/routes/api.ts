@@ -29,6 +29,7 @@ import {
   type RealtimeSolvePulse,
   type ShareCommentRequest,
   type ShareCommentResponse,
+  type SubscribeResponse,
   type SubmitSolutionRequest,
   type SubmitSolutionResponse,
   type VoteRigResponse,
@@ -40,6 +41,14 @@ import {
   getPostMeta,
   rigVotesKey,
 } from '../core/post';
+import {
+  addBlocksToHistogram,
+  buildNextRigPreview,
+  ensureInsightSeeded,
+  readInsight,
+  readPunchCard,
+  recordPunchTier,
+} from '../core/insight';
 
 type ErrorResponse = {
   status: 'error';
@@ -481,14 +490,17 @@ api.get('/state', async (c) => {
       : basePuzzle;
 
     await ensureSeededForDate(dateKey, puzzle);
+    await ensureInsightSeeded(dateKey, puzzle);
 
     const username = (await reddit.getCurrentUsername()) ?? 'anonymous';
-    const [streak, existingRaw, community] = await Promise.all([
+    const [streak, existingRaw, community, punchCard, insight] = await Promise.all([
       syncVerifiedStreak(username),
       username !== 'anonymous'
         ? redis.hGet(blueprintsKey(dateKey), username)
         : Promise.resolve(undefined),
       loadCommunitySummary(dateKey),
+      readPunchCard(username),
+      readInsight(dateKey),
     ]);
 
     let userSolution: GhostBlueprint | null = null;
@@ -516,6 +528,9 @@ api.get('/state', async (c) => {
       userPercentile,
       community,
       featuredRig: activeFeaturedRig,
+      nextRigPreview: buildNextRigPreview(),
+      punchCard,
+      insight,
     });
   } catch (error) {
     console.error('GET /api/state failed:', error);
@@ -606,10 +621,23 @@ api.post('/submit', async (c) => {
       ]);
     }
 
-    const [streak, { percentile, rank }, community] = await Promise.all([
+    if (isPersonalBest) {
+      try {
+        await ensureInsightSeeded(dateKey, puzzle);
+        if (prevSolution) await addBlocksToHistogram(dateKey, prevSolution.blocks, -1);
+        await addBlocksToHistogram(dateKey, solution.blocks, 1);
+        if (rawUsername) await recordPunchTier(rawUsername, dateKey, clampedTilt);
+      } catch (insightErr) {
+        console.warn('Insight/punch-card update skipped:', insightErr);
+      }
+    }
+
+    const [streak, { percentile, rank }, community, punchCard, insight] = await Promise.all([
       syncVerifiedStreak(username),
       computePercentile(dateKey, username),
       loadCommunitySummary(dateKey),
+      readPunchCard(rawUsername ?? 'anonymous'),
+      readInsight(dateKey),
     ]);
 
     let flairAwarded: string | undefined;
@@ -655,6 +683,8 @@ api.post('/submit', async (c) => {
       rank,
       streak,
       community,
+      punchCard,
+      insight,
       ...(flairAwarded ? { flairAwarded } : {}),
     });
   } catch (error) {
@@ -692,11 +722,22 @@ api.post('/share-comment', async (c) => {
             : '━━━△━━━';
     const medalSuffix = body.medal ? ` · **${body.medal}**` : '';
 
+    const duel = body.duelVictory;
+    const duelLine =
+      duel &&
+      typeof duel.username === 'string' &&
+      /^[A-Za-z0-9_-]{1,32}$/.test(duel.username) &&
+      Number.isFinite(duel.delta) &&
+      duel.delta > 0
+        ? `⚔️ Beat u/${duel.username} by ${Math.min(duel.delta, 99).toFixed(2)}°`
+        : null;
+
     const commentText = [
       `**CANTILEVER #${dayTag}** · *${body.title}*${medalSuffix}`,
       ``,
       `\`${levelGauge}\` **${body.tiltDeg.toFixed(2)}° tilt** · Top **${body.percentile}%**`,
       `Blocks: \`${filledBlocks}${emptyBlocks}\` (${body.blockCount}/${body.totalBlocks}) · Overhang: **+${body.overhang.toFixed(2)}m** · Streak: **${body.streak}d**`,
+      ...(duelLine ? ['', duelLine] : []),
     ].join('\n');
 
     try {
@@ -733,6 +774,21 @@ api.post('/share-comment', async (c) => {
       },
       500
     );
+  }
+});
+
+api.post('/subscribe', async (c) => {
+  try {
+    await reddit.subscribeToCurrentSubreddit();
+    return c.json<SubscribeResponse>({ subscribed: true });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // Already subscribed counts as success; permission or other errors degrade quietly.
+    if (/already/i.test(message)) {
+      return c.json<SubscribeResponse>({ subscribed: true });
+    }
+    console.warn('POST /api/subscribe skipped:', message);
+    return c.json<SubscribeResponse>({ subscribed: false });
   }
 });
 

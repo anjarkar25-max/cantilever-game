@@ -40,6 +40,50 @@ export interface CommunityRig {
   hasVoted?: boolean;
 }
 
+export type PunchTier = 'gold' | 'silver' | 'pass' | 'none';
+
+/** Tier thresholds for the 7-day Brass Engineer's Punch Card. */
+export const PUNCH_SILVER_DEG = 0.35;
+
+export function getPunchTier(tiltDeg: number): PunchTier {
+  if (tiltDeg <= 0.05) return 'gold';
+  if (tiltDeg <= PUNCH_SILVER_DEG) return 'silver';
+  if (tiltDeg <= 1.5) return 'pass';
+  return 'none';
+}
+
+export interface PunchCardSlot {
+  dateKey: string;
+  tier: PunchTier;
+}
+
+export interface NextRigPreview {
+  dayNumber: number;
+  dateKey: string;
+  mechanic: string;
+  nextUtcResetMs: number;
+}
+
+export interface CommunityInsight {
+  /** Side that most block tumbles went toward (null when no data). */
+  tipSide: 'left' | 'right' | null;
+  tipPct: number;
+  totalTips: number;
+  /** Normalised 0..1 mass density per bin across the beam, left to right. */
+  density: number[];
+  minX: number;
+  maxX: number;
+}
+
+export interface SubscribeResponse {
+  subscribed: boolean;
+}
+
+export interface TelemetryTipRequest {
+  dayKey: string;
+  side: 'left' | 'right';
+}
+
 export interface DailyStateResponse {
   type: 'state';
   postId: string;
@@ -52,6 +96,9 @@ export interface DailyStateResponse {
   userPercentile: number | null;
   community: CommunitySummary;
   featuredRig: CommunityRig | null;
+  nextRigPreview: NextRigPreview;
+  punchCard: PunchCardSlot[];
+  insight: CommunityInsight | null;
 }
 
 export interface SubmitSolutionRequest {
@@ -69,6 +116,8 @@ export interface SubmitSolutionResponse {
   rank: number;
   streak: PlayerStreak;
   community: CommunitySummary;
+  punchCard?: PunchCardSlot[];
+  insight?: CommunityInsight | null;
   flairAwarded?: string;
 }
 
@@ -83,6 +132,7 @@ export interface ShareCommentRequest {
   percentile: number;
   streak: number;
   medal?: string;
+  duelVictory?: { username: string; delta: number };
 }
 
 export interface ShareCommentResponse {

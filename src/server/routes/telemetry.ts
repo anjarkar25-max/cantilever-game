@@ -1,7 +1,26 @@
 import { Hono } from 'hono';
 import { telemetry } from '@devvit/analytics/server/reddit';
+import { reddit } from '@devvit/web/server';
+import type { TelemetryTipRequest } from '../../shared/api';
+import { isValidDayKey, recordTip } from '../core/insight';
 
 export const telemetryRoutes = new Hono();
+
+// Fire-and-forget: records which side a block tumbled toward. Never errors to the client.
+telemetryRoutes.post('/tip', async (c) => {
+  try {
+    const body = (await c.req.json()) as Partial<TelemetryTipRequest>;
+    if (!isValidDayKey(body.dayKey) || (body.side !== 'left' && body.side !== 'right')) {
+      return c.json({ ok: false });
+    }
+    const username = (await reddit.getCurrentUsername()) ?? 'anonymous';
+    const ok = await recordTip(body.dayKey, body.side, username);
+    return c.json({ ok });
+  } catch (err) {
+    console.warn('Tip telemetry skipped:', err);
+    return c.json({ ok: false });
+  }
+});
 
 type ProgressBody = Parameters<typeof telemetry.journeyProgress>[0];
 type InteractionBody = Parameters<typeof telemetry.journeyInteraction>[0];
