@@ -1,6 +1,7 @@
 import { redis } from '@devvit/web/server';
 import {
   type CommunityInsight,
+  getMechanicLabel,
   type GhostBlueprint,
   getPunchTier,
   type NextRigPreview,
@@ -64,21 +65,6 @@ function hashSeed(text: string): number {
 
 /* ---------- Tomorrow's rig teaser ---------- */
 
-function mechanicLabel(puzzle: DailyPuzzle): string {
-  switch (puzzle.modifierLabel) {
-    case 'NO-BUILD SPAN':
-      return 'EXCLUSION ZONE';
-    case 'CROSSWIND + NO-BUILD':
-      return 'CROSSWIND + EXCLUSION ZONE';
-    case 'BALLAST + NO-BUILD':
-      return 'ROLLING BALLAST + EXCLUSION ZONE';
-    case undefined:
-      return Math.abs(puzzle.pivotX) >= 0.2 ? 'ASYMMETRIC FULCRUM' : 'CONCRETE PIER';
-    default:
-      return puzzle.modifierLabel;
-  }
-}
-
 export function buildNextRigPreview(): NextRigPreview {
   const todayKey = getUtcDateKey(0);
   const tomorrowKey = shiftDateKey(todayKey, 1);
@@ -87,7 +73,7 @@ export function buildNextRigPreview(): NextRigPreview {
   return {
     dayNumber: puzzle.dayNumber,
     dateKey: tomorrowKey,
-    mechanic: mechanicLabel(puzzle),
+    mechanic: getMechanicLabel(puzzle),
     nextUtcResetMs: Date.UTC(y ?? 2026, (m ?? 1) - 1, d ?? 1),
   };
 }

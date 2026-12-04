@@ -3,7 +3,7 @@ import './index.css';
 import { context, requestExpandedMode } from '@devvit/web/client';
 import React, { StrictMode, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { type DailyStateResponse, promotedRigToPuzzle } from '../shared/api';
+import { type DailyStateResponse, getMechanicLabel, promotedRigToPuzzle } from '../shared/api';
 import { generateDailyPuzzle, getUtcDateKey } from '../shared/physics';
 
 export const Splash = (): React.JSX.Element => {
@@ -60,6 +60,7 @@ export const Splash = (): React.JSX.Element => {
 
   const dayTag = String(puzzle.dayNumber).padStart(2, '0');
   const totalSolvers = state?.community.totalSolvers ?? 15;
+  const mechanic = puzzle.modifierLabel ? puzzle.modifierLabel : getMechanicLabel(puzzle);
   const streakDays = state?.streak.current ?? 0;
   const alreadySolved = Boolean(state?.userSolution);
   const leader = state?.community.precisionLeader ?? null;
@@ -74,7 +75,7 @@ export const Splash = (): React.JSX.Element => {
 
   return (
     <div
-      className={`drafting-grid flex h-screen w-screen flex-col justify-between p-5 ${
+      className={`drafting-grid flex h-screen w-screen flex-col justify-between gap-1.5 overflow-hidden p-3 sm:p-5 ${
         darkMode ? 'dark-drafting' : ''
       }`}
     >
@@ -87,19 +88,16 @@ export const Splash = (): React.JSX.Element => {
           >
             DAILY #{dayTag}
           </span>
-          <span className="tabular-mono text-xs opacity-70">{dateKey} UTC</span>
-          {puzzle.modifierLabel && (
-            <span
-              className="tabular-mono inline-block rounded border px-1.5 py-0.5 text-[9.5px] font-bold"
-              style={{
-                borderColor: isCommunityPick ? 'var(--accent-gold)' : 'var(--accent-terracotta)',
-                color: isCommunityPick ? 'var(--accent-gold)' : 'var(--accent-terracotta)',
-              }}
-            >
-              {puzzle.modifierLabel}
-            </span>
-          )}
-        </div>
+          <span className="tabular-mono hidden text-xs opacity-70 sm:inline">{dateKey} UTC</span>
+          <span
+            className="tabular-mono inline-block rounded border px-1.5 py-0.5 text-[9.5px] font-bold sm:text-[10.5px]"
+            style={{
+              borderColor: isCommunityPick ? 'var(--accent-gold)' : 'var(--accent-terracotta)',
+              color: isCommunityPick ? 'var(--accent-gold)' : 'var(--accent-terracotta)',
+            }}
+          >
+            {mechanic}
+          </span>        </div>
 
         <div className="tabular-mono flex items-center gap-2 text-xs">
           {streakDays > 0 && (
@@ -110,24 +108,26 @@ export const Splash = (): React.JSX.Element => {
               {streakDays}D STREAK
             </span>
           )}
-          <span className="rounded border border-current/20 px-2 py-0.5 opacity-80">
-            {totalSolvers} SOLVED
-          </span>
         </div>
       </div>
 
       {/* Center Interactive Blueprint Preview */}
-      <div className="flex flex-col items-center justify-center gap-1.5">
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 sm:gap-1.5">
         <div className="text-center">
-          <h1 className="tabular-mono text-2xl font-bold tracking-[0.26em] sm:text-3xl">
+          <h1 className="tabular-mono text-xl font-bold tracking-[0.26em] sm:text-3xl">
             CANTILEVER
           </h1>
-          <p className="tabular-mono mt-1 text-xs opacity-70">
+          <p className="tabular-mono mt-0.5 text-[10.5px] opacity-70 sm:mt-1 sm:text-xs">
             {puzzle.title.toUpperCase()} · 5 BLOCKS · ±1.5° EQUILIBRIUM
           </p>
         </div>
 
-        <svg viewBox="0 0 420 135" className="h-28 w-full max-w-[420px] overflow-visible">
+        <svg
+          viewBox="0 0 420 135"
+          preserveAspectRatio="xMidYMid meet"
+          className="min-h-0 w-full max-w-[420px] flex-1 overflow-visible"
+          style={{ maxHeight: 128 }}
+        >
           <defs>
             <pattern
               id="splash-no-build"
@@ -260,22 +260,34 @@ export const Splash = (): React.JSX.Element => {
           </g>
         </svg>
 
-        {/* Live Subreddit Record Holder Bar */}
-        {leader && (
-          <div
-            className="tabular-mono flex items-center gap-2 rounded-full border border-current/20 px-3 py-1 text-[10.5px]"
+        {/* Live Record + Architect Count */}
+        <div className="tabular-mono flex max-w-full flex-wrap items-center justify-center gap-1.5 text-[10px] sm:text-[10.5px]">
+          {leader && (
+            <span
+              className="flex items-center gap-1.5 rounded-full border px-2.5 py-0.5"
+              style={{ backgroundColor: 'var(--paper-surface)', borderColor: 'var(--accent-gold)' }}
+            >
+              <span style={{ color: 'var(--accent-gold)' }}>★</span>
+              <span className="opacity-70">#1</span>
+              <span className="max-w-[7rem] truncate font-bold">u/{leader.username}</span>
+              <span className="font-bold" style={{ color: 'var(--accent-emerald)' }}>
+                {leader.tiltDeg.toFixed(2)}°
+              </span>
+            </span>
+          )}
+          <span
+            className="flex items-center gap-1.5 rounded-full border border-current/20 px-2.5 py-0.5"
             style={{ backgroundColor: 'var(--paper-surface)' }}
           >
-            <span style={{ color: 'var(--accent-gold)' }}>★</span>
-            <span className="opacity-70">RECORD TO BEAT:</span>
-            <span className="font-bold">u/{leader.username}</span>
-            <span className="font-bold" style={{ color: 'var(--accent-emerald)' }}>
-              {leader.tiltDeg.toFixed(2)}°
-            </span>
-          </div>
-        )}
+            <span
+              className="inline-block h-1.5 w-1.5 rounded-full"
+              style={{ backgroundColor: 'var(--accent-emerald)' }}
+            />
+            <span className="font-bold">{totalSolvers.toLocaleString()}</span>
+            <span className="opacity-70">ARCHITECTS TODAY</span>
+          </span>
+        </div>
       </div>
-
       {/* Bottom Launch Action */}
       <div className="flex flex-col items-center gap-1.5">
         <button
@@ -290,7 +302,7 @@ export const Splash = (): React.JSX.Element => {
             ? `SOLVED (${state?.userSolution?.tiltDeg.toFixed(2)}°) · OPTIMIZE OR VIEW GHOSTS →`
             : `PLAY RIG #${dayTag} →`}
         </button>
-        <div className="tabular-mono text-[10px] opacity-55">
+        <div className="tabular-mono hidden text-[10px] opacity-55 [@media(min-height:340px)]:block">
           {context.username ? `u/${context.username}` : 'ARCHITECT'} · CHASE ±0.05° GOLD · COMPARE GHOST BLUEPRINTS
         </div>
       </div>

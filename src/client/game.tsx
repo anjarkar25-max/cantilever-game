@@ -72,7 +72,11 @@ interface DraftRigConfig {
   fixedLoadMass: number;
 }
 
+/** Touch drags lift the held block this many screen px above the thumb. */
+const TOUCH_LIFT_PX = 56;
+
 interface DragSession {
+  touch: boolean;
   blockId: string;
   material: MaterialType;
   pointerX: number;
@@ -85,6 +89,7 @@ interface SnapFx {
   xMeters: number;
   tier: 0 | 1;
   isMagLock?: boolean;
+  material?: MaterialType | undefined;
 }
 
 interface FallingBlock {
@@ -414,6 +419,7 @@ function CantileverGame(): React.JSX.Element {
   const duelLeadRef = useRef<boolean>(false);
   const leaderTiltRef = useRef<number | null>(null);
   const duelFoeNameRef = useRef<string | null>(null);
+  const dragLiftRef = useRef<number>(0);
   const dayOffsetRef = useRef<number>(0);
   const startTimeRef = useRef<number>(Date.now());
   const winTriggeredRef = useRef<boolean>(false);
@@ -457,11 +463,14 @@ function CantileverGame(): React.JSX.Element {
     newtonTimerRef.current = window.setTimeout(() => setNewtonBubbleOpen(false), durationMs);
   }, []);
 
-  const triggerSnapFx = useCallback((xMeters: number, tier: 0 | 1, isMagLock = false) => {
-    setSnapFx({ id: Date.now(), xMeters, tier, isMagLock });
+  const triggerSnapFx = useCallback(
+    (xMeters: number, tier: 0 | 1, isMagLock = false, material?: MaterialType) => {
+    setSnapFx({ id: Date.now(), xMeters, tier, isMagLock, material });
     if (snapFxTimerRef.current) window.clearTimeout(snapFxTimerRef.current);
     snapFxTimerRef.current = window.setTimeout(() => setSnapFx(null), 430);
-  }, []);
+    },
+    []
+  );
 
   const triggerDropAnim = useCallback((blockId: string) => {
     setRecentDropId(blockId);
@@ -784,7 +793,7 @@ function CantileverGame(): React.JSX.Element {
         } else {
           soundEngine.playPlace(blk.material);
         }
-        triggerSnapFx(blk.x, blk.tier, blk.material === 'iron' || onIron);
+        triggerSnapFx(blk.x, blk.tier, blk.material === 'iron' || onIron, blk.material);
         triggerDropAnim(blk.blockId);
       }, 320 + idx * stepDelayMs);
       replayTimersRef.current.push(tid);
@@ -1225,17 +1234,29 @@ function CantileverGame(): React.JSX.Element {
   );
 
   const startDrag = useCallback(
-    (blockId: string, material: MaterialType, clientX: number, clientY: number) => {
+    (
+      blockId: string,
+      material: MaterialType,
+      clientX: number,
+      clientY: number,
+      pointerType: string = 'mouse'
+    ) => {
       if (physics.isSolved || showNewtonIntro || replayActive) return;
       soundEngine.playPickup();
-      const pt = clientToSvgCoords(clientX, clientY);
+      const rawPt = clientToSvgCoords(clientX, clientY);
+      // Touch only: hold the block above the thumb so it never covers the landing spot
+      const isTouch = pointerType === 'touch';
+      const rect = svgRef.current?.getBoundingClientRect();
+      const liftSvg = isTouch && rect && rect.height > 0 ? TOUCH_LIFT_PX * (VIEW_H / rect.height) : 0;
+      dragLiftRef.current = liftSvg;
+      const pt = { x: rawPt.x, y: rawPt.y - liftSvg };
       const { beamX, distFromBeam } = svgPointToBeamMeters(pt.x, pt.y, physics.angleDeg);
       const isOverBeam = distFromBeam > -130 && distFromBeam < 70;
       const preview = isOverBeam
         ? resolveBlockPlacement(puzzle, placed, blockId, material, beamX)
         : null;
       setSelectedBlockId(blockId);
-      setDrag({ blockId, material, pointerX: pt.x, pointerY: pt.y, preview });
+      setDrag({ touch: isTouch, blockId, material, pointerX: pt.x, pointerY: pt.y, preview });
     },
     [
       clientToSvgCoords,
@@ -1255,7 +1276,8 @@ function CantileverGame(): React.JSX.Element {
     if (!isDragging) return;
 
     const handleMove = (e: PointerEvent) => {
-      const pt = clientToSvgCoords(e.clientX, e.clientY);
+      const rawPt = clientToSvgCoords(e.clientX, e.clientY);
+      const pt = { x: rawPt.x, y: rawPt.y - dragLiftRef.current };
       const { beamX, distFromBeam } = svgPointToBeamMeters(pt.x, pt.y, physics.angleDeg);
       const isOverBeam = distFromBeam > -140 && distFromBeam < 75;
       setDrag((prev) => {
@@ -1312,7 +1334,12 @@ function CantileverGame(): React.JSX.Element {
             soundEngine.playPlace(nextBlock.material);
           }
 
-          triggerSnapFx(nextBlock.x, nextBlock.tier, stackedOnIron || nextBlock.material === 'iron');
+          triggerSnapFx(
+            nextBlock.x,
+            nextBlock.tier,
+            stackedOnIron || nextBlock.material === 'iron',
+            nextBlock.material
+          );
           triggerDropAnim(nextBlock.blockId);
 
           if (!firstBlockTelemetryRef.current) {
@@ -1628,6 +1655,24 @@ function CantileverGame(): React.JSX.Element {
         )
       )
     : 0;
+
+  // Static-friction tension: blocks at 80%+ of their slip tilt (display only; physics untouched)
+  const strainSet = new Set<string>();
+  if (!physics.isSolved && !replayActive && !drag) {
+    for (const b of placed) {
+      const slipDeg = MATERIALS[b.material].slipThresholdDeg;
+      if (slipDeg > 90 || absTilt < slipDeg * 0.8) continue;
+      const chockedByIron =
+        b.tier === 1 &&
+        placed.some(
+          (o) =>
+            o.tier === 0 &&
+            o.material === 'iron' &&
+            Math.abs(o.x - b.x) <= MATERIALS.iron.width * 0.72
+        );
+      if (!chockedByIron) strainSet.add(b.blockId);
+    }
+  }
 
   const subredditLabel =
     (context as { subredditName?: string }).subredditName ?? 'CantileverGame';
@@ -2803,6 +2848,74 @@ function CantileverGame(): React.JSX.Element {
                 </g>
               )}
 
+              {/* Heavy-Drop Chalk Dust (4-6 particles, scaled by mass) */}
+              {snapFx && snapFx.material && (() => {
+                const mass = MATERIALS[snapFx.material].mass;
+                const count = mass >= 3.5 ? 6 : mass >= 2 ? 5 : 4;
+                const spread = 0.8 + Math.min(1, mass / 4) * 0.5;
+                const dust = [
+                  [-20, -9],
+                  [-11, -15],
+                  [-4, -8],
+                  [6, -14],
+                  [13, -9],
+                  [22, -12],
+                ].slice(0, count);
+                const baseY = -BEAM_THICKNESS_PX / 2 - (snapFx.tier === 0 ? 0 : 0.48 * PX_PER_M);
+                return (
+                  <g
+                    key={`dust-${snapFx.id}`}
+                    transform={`translate(${snapFx.xMeters * PX_PER_M}, ${baseY})`}
+                    pointerEvents="none"
+                  >
+                    {dust.map(([dx, dy], i) => (
+                      <circle
+                        key={i}
+                        className="chalk-dust"
+                        cx={0}
+                        cy={-1}
+                        r={1.3 + (i % 3) * 0.45}
+                        fill={darkMode ? '#E6E1D3' : '#6B6455'}
+                        style={
+                          {
+                            '--dx': `${(dx ?? 0) * spread}px`,
+                            '--dy': `${(dy ?? 0) * spread}px`,
+                          } as React.CSSProperties
+                        }
+                      />
+                    ))}
+                  </g>
+                );
+              })()}
+
+              {/* Magnetic Iron Weld Seam Ring Pulse (brass + cyan) */}
+              {snapFx?.isMagLock && (
+                <g
+                  key={`ring-${snapFx.id}`}
+                  transform={`translate(${snapFx.xMeters * PX_PER_M}, ${
+                    -BEAM_THICKNESS_PX / 2 - (snapFx.tier === 0 ? 0 : 0.48 * PX_PER_M)
+                  })`}
+                  pointerEvents="none"
+                >
+                  <polygon
+                    className="weld-ring"
+                    points="0,-14 12,-7 12,7 0,14 -12,7 -12,-7"
+                    fill="none"
+                    stroke="#22D3EE"
+                    strokeWidth={2}
+                  />
+                  <circle
+                    className="weld-ring weld-ring-delay"
+                    cx={0}
+                    cy={0}
+                    r={11}
+                    fill="none"
+                    stroke="var(--accent-brass)"
+                    strokeWidth={2}
+                  />
+                </g>
+              )}
+
               {/* Player-Placed Blocks (or Replay Blocks during ▶ WATCH #1) */}
               {placed.map((block) => {
                 const spec = MATERIALS[block.material];
@@ -2816,11 +2929,23 @@ function CantileverGame(): React.JSX.Element {
                 const isSlipping = warningSet.has(block.blockId);
                 const isBraked = brakedSet.has(block.blockId);
                 const isDropping = recentDropId === block.blockId;
+                const isStrained = !isSlipping && !isBeingDragged && strainSet.has(block.blockId);
+                // Damped landing thud: 1.5px (CDR 1kg) up to 2.5px (LED 4kg)
+                const thudPx = 1.5 + Math.max(0, Math.min(1, (spec.mass - 1) / 3));
 
                 return (
                   <g
                     key={block.blockId}
-                    className={isSlipping ? 'slip-shake' : isDropping ? 'block-drop' : undefined}
+                    className={
+                      isSlipping
+                        ? 'slip-shake'
+                        : isDropping
+                          ? 'block-drop'
+                          : isStrained
+                            ? 'friction-tremor'
+                            : undefined
+                    }
+
                     opacity={
                       isBeingDragged
                         ? 0.35
@@ -2830,10 +2955,15 @@ function CantileverGame(): React.JSX.Element {
                             ? 0.85
                             : 1
                     }
-                    style={{ cursor: physics.isSolved || replayActive ? 'default' : 'grab' }}
+                    style={
+                      {
+                        cursor: physics.isSolved || replayActive ? 'default' : 'grab',
+                        ...(isDropping ? { '--thud': `${thudPx.toFixed(2)}px` } : {}),
+                      } as React.CSSProperties
+                    }
                     onPointerDown={(e) => {
                       e.stopPropagation();
-                      startDrag(block.blockId, block.material, e.clientX, e.clientY);
+                      startDrag(block.blockId, block.material, e.clientX, e.clientY, e.pointerType);
                     }}
                   >
                     {block.material === 'rubber' && damperActive && (
@@ -2917,6 +3047,20 @@ function CantileverGame(): React.JSX.Element {
                         strokeOpacity={0.65}
                         strokeDasharray="4 3"
                         strokeWidth={2}
+                      />
+                    )}
+
+                    {isStrained && (
+                      <line
+                        className="friction-warn"
+                        x1={x + 2}
+                        y1={y + h + 2.5}
+                        x2={x + w - 2}
+                        y2={y + h + 2.5}
+                        stroke="#F59E0B"
+                        strokeWidth={2}
+                        strokeLinecap="round"
+                        pointerEvents="none"
                       />
                     )}
 
@@ -3041,6 +3185,57 @@ function CantileverGame(): React.JSX.Element {
               </g>
             );
           })}
+
+          {/* Touch Only: Brass Plumb Line + Target Reticle from the lifted block to the beam */}
+          {drag?.touch && (() => {
+            const spec = MATERIALS[drag.material];
+            const h = spec.height * PX_PER_M;
+            const theta = (physics.angleDeg * Math.PI) / 180;
+            const cosT = Math.cos(theta);
+            const sinT = Math.sin(theta);
+            if (Math.abs(cosT) < 0.05) return null;
+            // Intersect the vertical line x = pointerX with the beam's top surface
+            const halfT = BEAM_THICKNESS_PX / 2;
+            const localX = (drag.pointerX - pivotScreenX - halfT * sinT) / cosT;
+            const contactY = PIVOT_SCREEN_Y + localX * sinT - halfT * cosT;
+            const beamLocalMin = (-puzzle.beamHalfLength - puzzle.pivotX) * PX_PER_M;
+            const beamLocalMax = (puzzle.beamHalfLength - puzzle.pivotX) * PX_PER_M;
+            const blockBottom = drag.pointerY + h / 2;
+            if (localX < beamLocalMin || localX > beamLocalMax || contactY <= blockBottom) {
+              return null;
+            }
+            return (
+              <g pointerEvents="none">
+                <line
+                  x1={drag.pointerX}
+                  y1={blockBottom}
+                  x2={drag.pointerX}
+                  y2={contactY}
+                  stroke="var(--accent-brass)"
+                  strokeWidth={1.75}
+                  strokeDasharray="5 4"
+                  strokeLinecap="round"
+                />
+                <circle
+                  cx={drag.pointerX}
+                  cy={contactY}
+                  r={5}
+                  fill="none"
+                  stroke="var(--accent-brass)"
+                  strokeWidth={1.5}
+                />
+                <line
+                  x1={drag.pointerX - 9}
+                  y1={contactY}
+                  x2={drag.pointerX + 9}
+                  y2={contactY}
+                  stroke="var(--accent-brass)"
+                  strokeWidth={1.5}
+                  strokeLinecap="round"
+                />
+              </g>
+            );
+          })()}
 
           {/* Floating Block Following Pointer During Drag */}
           {drag && (() => {
@@ -3421,11 +3616,18 @@ function CantileverGame(): React.JSX.Element {
                       <button
                         type="button"
                         onClick={() => setLeaderboardOpen((v) => !v)}
-                        className="tabular-mono flex w-full cursor-pointer items-center justify-between rounded border border-current/20 px-2.5 py-1.5 text-[10.5px] font-bold tracking-[0.08em] transition hover:bg-current/10"
+                        className="tabular-mono flex w-full cursor-pointer items-center justify-between rounded border-2 px-2.5 py-1.5 text-[10.5px] font-bold tracking-[0.06em] transition hover:opacity-90"
+                        style={{
+                          borderColor: 'var(--accent-brass)',
+                          color: 'var(--accent-brass)',
+                          backgroundColor: 'var(--paper-surface)',
+                        }}
                         aria-expanded={leaderboardOpen}
                       >
-                        <span>⚔️ DUEL AN ARCHITECT</span>
-                        <span className="opacity-70">{leaderboardOpen ? '▴' : '▾'}</span>
+                        <span>
+                          ⚔️ DUEL ANY ARCHITECT (TOP {Math.min(12, community.sampleGhosts.length)})
+                        </span>
+                        <span>{leaderboardOpen ? '▴' : '▾'}</span>
                       </button>
                       {leaderboardOpen && (
                         <ul className="mt-1 max-h-36 overflow-y-auto rounded border border-current/15">
@@ -3786,7 +3988,7 @@ function CantileverGame(): React.JSX.Element {
                 onPointerDown={(e) => {
                   if (dockDisabled) return;
                   e.preventDefault();
-                  startDrag(item.id, item.material, e.clientX, e.clientY);
+                  startDrag(item.id, item.material, e.clientX, e.clientY, e.pointerType);
                 }}
                 className={`flex flex-1 flex-col items-center rounded border px-2 py-1.5 transition ${
                   dockDisabled

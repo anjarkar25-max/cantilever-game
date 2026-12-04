@@ -1,4 +1,10 @@
-import type { DailyPuzzle, PlacedBlock } from './physics';
+import {
+  BALANCE_TOLERANCE_DEG,
+  type DailyPuzzle,
+  GOLD_TOLERANCE_DEG,
+  type PlacedBlock,
+  SILVER_TOLERANCE_DEG,
+} from './physics';
 
 export interface GhostBlueprint {
   username: string;
@@ -42,14 +48,28 @@ export interface CommunityRig {
 
 export type PunchTier = 'gold' | 'silver' | 'pass' | 'none';
 
-/** Tier thresholds for the 7-day Brass Engineer's Punch Card. */
-export const PUNCH_SILVER_DEG = 0.35;
-
+/** Punch-card tiers share the in-game medal thresholds (gold 0.05°, silver 0.25°, pass 1.5°). */
 export function getPunchTier(tiltDeg: number): PunchTier {
-  if (tiltDeg <= 0.05) return 'gold';
-  if (tiltDeg <= PUNCH_SILVER_DEG) return 'silver';
-  if (tiltDeg <= 1.5) return 'pass';
+  if (tiltDeg <= GOLD_TOLERANCE_DEG) return 'gold';
+  if (tiltDeg <= SILVER_TOLERANCE_DEG) return 'silver';
+  if (tiltDeg <= BALANCE_TOLERANCE_DEG) return 'pass';
   return 'none';
+}
+
+/** Player-facing mechanic name for a puzzle (used by the splash and next-rig teaser). */
+export function getMechanicLabel(puzzle: DailyPuzzle): string {
+  switch (puzzle.modifierLabel) {
+    case 'NO-BUILD SPAN':
+      return 'EXCLUSION ZONE';
+    case 'CROSSWIND + NO-BUILD':
+      return 'CROSSWIND + EXCLUSION ZONE';
+    case 'BALLAST + NO-BUILD':
+      return 'ROLLING BALLAST + EXCLUSION ZONE';
+    case undefined:
+      return Math.abs(puzzle.pivotX) >= 0.2 ? 'ASYMMETRIC FULCRUM' : 'CONCRETE PIER';
+    default:
+      return puzzle.modifierLabel;
+  }
 }
 
 export interface PunchCardSlot {
