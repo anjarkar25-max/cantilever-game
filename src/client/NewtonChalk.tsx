@@ -5,7 +5,33 @@ import newtonPortraitUrl from './assets/newton-portrait.jpg';
 
 export type NewtonMood = 'challenge' | 'quizzical' | 'impressed';
 
+/** One-line kit / fragile-span rule appended to the daily briefing. */
+function getKitBriefing(puzzle: DailyPuzzle): string {
+  const parts: string[] = [];
+  if (puzzle.kit === 'iron-cedar') {
+    parts.push('Iron & Cedar day: no DMP damper, no LED lead. Stack on Cast Iron.');
+  } else if (puzzle.kit === 'heavy-foundry') {
+    parts.push('Heavy Foundry day: only BRS, IRN and LED. Counterweight leverage wins.');
+  }
+  if (puzzle.fragileZone) {
+    parts.push(
+      `Fragile span: over ${puzzle.fragileZone.maxMass}kg inside the timber and it cracks.`
+    );
+  }
+  return parts.join(' ');
+}
+
 export function getNewtonChallengeLine(puzzle: DailyPuzzle): string {
+  const kitLine = getKitBriefing(puzzle);
+  const base = getBaseChallengeLine(puzzle);
+  if (!kitLine) return base;
+  // Pure kit days lead with the kit rule; modifier days keep their hook and add the rule.
+  return puzzle.wind || puzzle.ballast || puzzle.noBuildZones?.length
+    ? `${base} ${kitLine}`
+    : kitLine;
+}
+
+function getBaseChallengeLine(puzzle: DailyPuzzle): string {
   if (puzzle.modifierLabel?.includes('COMMUNITY PICK')) {
     return 'A fellow architect drafted this rig. Prove it obeys ∑τ = 0.';
   }

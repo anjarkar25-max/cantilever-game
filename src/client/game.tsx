@@ -35,22 +35,34 @@ import {
 } from '../shared/api';
 import {
   BALANCE_TOLERANCE_DEG,
+  buildParGhosts,
   createInitialPhysicsState,
   type DailyPuzzle,
   FIXED_DT,
   generateDailyPuzzle,
+  generatePracticeRig,
+  getFragileMass,
+  getFragileOverload,
+  getKitBadge,
   getMaxOverhang,
   getMedalInfo,
   getUtcDateKey,
   GOLD_TOLERANCE_DEG,
   HOLD_REQUIRED_SECONDS,
+  KITS,
   MATERIALS,
   type MaterialType,
   type PhysicsState,
+  type ParTier,
   type PlacedBlock,
+  PRACTICE_RIGS,
   resolveBlockPlacement,
+  resolveFragileSpan,
+  spawnTumbleBody,
   stepBlockSlip,
   stepPhysics,
+  stepTumbleBody,
+  type TumbleBody,
 } from '../shared/physics';
 import { soundEngine } from './audio';
 import {
@@ -68,7 +80,7 @@ const PIVOT_SCREEN_Y = 236;
 const BEAM_THICKNESS_PX = 16;
 
 type GhostOverlayMode = 'off' | 'all' | 'precision' | 'overhang';
-type PlayMode = 'daily' | 'community' | 'creator-test';
+type PlayMode = 'daily' | 'community' | 'creator-test' | 'practice';
 type StudioTab = 'browse' | 'create';
 
 interface DraftRigConfig {
@@ -90,7 +102,21 @@ interface DragSession {
   pointerX: number;
   pointerY: number;
   preview: PlacedBlock | null;
+  /** Placed block this drag started from (null for dock drags). */
+  origin: PlacedBlock | null;
+  /** Pointer start in SVG units; a tap that never leaves this radius only selects. */
+  startX: number;
+  startY: number;
+  moved: boolean;
 }
+
+/** Pointer travel (SVG units) before a tap on a placed block becomes a drag. */
+const TAP_SLOP_SVG = 7;
+
+/** Vernier nudge steps in beam units. */
+const NUDGE_FINE = 0.05;
+const NUDGE_COARSE = 0.25;
+const FLEX_MAX_PX = 6;
 
 interface SnapFx {
   id: number;
@@ -100,16 +126,28 @@ interface SnapFx {
   material?: MaterialType | undefined;
 }
 
-interface FallingBlock {
-  id: string;
-  material: MaterialType;
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  rot: number;
-  vrot: number;
-  life: number;
+/** Display name for a duel/replay opponent: Reddit users get u/, Master Architects do not. */
+function ghostName(ghost: { username: string; isPar?: boolean }): string {
+  return ghost.isPar ? ghost.username : `u/${ghost.username}`;
+}
+
+/** Closed band along the beam that follows the quadratic flex curve y = a * (x - pivot)^2. */
+function flexBandPath(
+  x0: number,
+  x1: number,
+  yTop: number,
+  yBot: number,
+  pivotPx: number,
+  a: number
+): string {
+  const u0 = x0 - pivotPx;
+  const u1 = x1 - pivotPx;
+  const xm = (x0 + x1) / 2;
+  const f = (n: number) => n.toFixed(2);
+  return (
+    `M${f(x0)},${f(yTop + a * u0 * u0)} Q${f(xm)},${f(yTop + a * u0 * u1)} ${f(x1)},${f(yTop + a * u1 * u1)} ` +
+    `L${f(x1)},${f(yBot + a * u1 * u1)} Q${f(xm)},${f(yBot + a * u0 * u1)} ${f(x0)},${f(yBot + a * u0 * u0)} Z`
+  );
 }
 
 const DEFAULT_DRAFT_RIG: DraftRigConfig = {
@@ -176,6 +214,36 @@ const PUNCH_TIER_LABEL: Record<PunchTier, string> = {
   pass: 'PASS',
   none: 'NO SOLVE',
 };
+
+const MATERIAL_ORDER: MaterialType[] = ['cedar', 'brass', 'iron', 'rubber', 'lead'];
+
+const PAR_TIER_COLOR: Record<ParTier, string> = {
+  bronze: '#C47F4A',
+  silver: '#BCC6D3',
+  gold: '#E8B93F',
+};
+
+/** Compass badge marking a permanent Master Architect benchmark (staff ghost, not a player). */
+function renderParBadge(tier: ParTier): React.JSX.Element {
+  const color = PAR_TIER_COLOR[tier];
+  return (
+    <span
+      className="inline-flex shrink-0 items-center gap-0.5 rounded-full border px-1 py-px"
+      style={{ borderColor: color }}
+      title="Master Architect par benchmark"
+    >
+      <svg width={14} height={14} viewBox="-8 -8 16 16" aria-hidden="true">
+        <circle r={6.6} fill="none" stroke={color} strokeWidth={1.2} />
+        <path d="M0,-5.4 L1.7,0 L0,5.4 L-1.7,0 Z" fill={color} />
+        <path d="M-5.4,0 L0,-1.2 L5.4,0 L0,1.2 Z" fill={color} fillOpacity={0.45} />
+        <circle r={0.9} fill="#1c1b18" />
+      </svg>
+      <span className="tabular-mono text-[8px] font-extrabold tracking-[0.14em]" style={{ color }}>
+        PAR
+      </span>
+    </span>
+  );
+}
 
 function PunchStamp({ tier }: { tier: PunchTier }): React.JSX.Element {
   const base: React.CSSProperties = {
@@ -298,6 +366,7 @@ function CantileverGame(): React.JSX.Element {
   const [featuredDailyRig, setFeaturedDailyRig] = useState<CommunityRig | null>(null);
   const [dayOffset, setDayOffset] = useState(0);
   const [playMode, setPlayMode] = useState<PlayMode>('daily');
+  const [practiceIndex, setPracticeIndex] = useState(0);
   const [activeCommunityRig, setActiveCommunityRig] = useState<CommunityRig | null>(null);
   const [draftRig, setDraftRig] = useState<DraftRigConfig>(DEFAULT_DRAFT_RIG);
 
@@ -332,6 +401,9 @@ function CantileverGame(): React.JSX.Element {
         draftRig.fixedLoadMass
       );
     }
+    if (playMode === 'practice') {
+      return generatePracticeRig(practiceIndex);
+    }
     const base = generateDailyPuzzle(activeDateKey);
     if (dayOffset === 0 && featuredDailyRig) {
       return promotedRigToPuzzle(featuredDailyRig, baseDateKey, base.dayNumber);
@@ -339,6 +411,7 @@ function CantileverGame(): React.JSX.Element {
     return base;
   }, [
     playMode,
+    practiceIndex,
     activeCommunityRig,
     draftRig,
     dayOffset,
@@ -370,7 +443,11 @@ function CantileverGame(): React.JSX.Element {
   // Sprint D: Sliding, Tumbling, and Braking Game-Feel State
   const [warningIds, setWarningIds] = useState<string[]>([]);
   const [brakedIds, setBrakedIds] = useState<string[]>([]);
-  const [fallingBlocks, setFallingBlocks] = useState<FallingBlock[]>([]);
+  const [fallingBlocks, setFallingBlocks] = useState<TumbleBody[]>([]);
+  // v0.0.22: fragile span snap flash, LAB / RIGS drawer, replay opponent
+  const [fragileSnapAt, setFragileSnapAt] = useState<number>(0);
+  const [labOpen, setLabOpen] = useState(false);
+  const [replayGhost, setReplayGhost] = useState<GhostBlueprint | null>(null);
   const [tumbleToast, setTumbleToast] = useState<string | null>(null);
 
   // Sprint F: Animated Ghost Replay + Live Head-to-Head Duel State
@@ -396,7 +473,11 @@ function CantileverGame(): React.JSX.Element {
 
   // v0.0.20: duel any architect, punch card, next-rig teaser, community insight
   const [duelTarget, setDuelTarget] = useState<GhostBlueprint | null>(null);
-  const [duelVictory, setDuelVictory] = useState<{ username: string; delta: number } | null>(null);
+  const [duelVictory, setDuelVictory] = useState<{
+    username: string;
+    delta: number;
+    isPar?: boolean;
+  } | null>(null);
   const [leaderboardOpen, setLeaderboardOpen] = useState(false);
   const [nextRig, setNextRig] = useState<NextRigPreview | null>(null);
   const [punchCard, setPunchCard] = useState<PunchCardSlot[]>([]);
@@ -417,6 +498,9 @@ function CantileverGame(): React.JSX.Element {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const placedRef = useRef<PlacedBlock[]>(placed);
   const puzzleRef = useRef<DailyPuzzle>(puzzle);
+  const physicsRef = useRef<PhysicsState>(physics);
+  const replayGhostRef = useRef<GhostBlueprint | null>(null);
+  const fragileFlashTimerRef = useRef<number | null>(null);
   const playModeRef = useRef<PlayMode>(playMode);
   const draggingIdRef = useRef<string | null>(null);
   const introOpenRef = useRef<boolean>(showNewtonIntro);
@@ -427,6 +511,7 @@ function CantileverGame(): React.JSX.Element {
   const duelLeadRef = useRef<boolean>(false);
   const leaderTiltRef = useRef<number | null>(null);
   const duelFoeNameRef = useRef<string | null>(null);
+  const duelFoeIsParRef = useRef<boolean>(false);
   const dragLiftRef = useRef<number>(0);
   const dayOffsetRef = useRef<number>(0);
   const startTimeRef = useRef<number>(0);
@@ -451,6 +536,8 @@ function CantileverGame(): React.JSX.Element {
   useLayoutEffect(() => {
     placedRef.current = placed;
     puzzleRef.current = puzzle;
+    physicsRef.current = physics;
+    replayGhostRef.current = replayGhost;
     playModeRef.current = playMode;
     dayOffsetRef.current = dayOffset;
     draggingIdRef.current = drag?.blockId ?? null;
@@ -573,6 +660,8 @@ function CantileverGame(): React.JSX.Element {
     setWarningIds([]);
     setBrakedIds([]);
     setFallingBlocks([]);
+    setFragileSnapAt(0);
+    setReplayGhost(null);
     setTumbleToast(null);
     slipTimersRef.current = {};
     placedTimestampsRef.current = {};
@@ -681,6 +770,7 @@ function CantileverGame(): React.JSX.Element {
       if (tumbleTimerRef.current) window.clearTimeout(tumbleTimerRef.current);
       if (dropAnimTimerRef.current) window.clearTimeout(dropAnimTimerRef.current);
       if (newtonTimerRef.current) window.clearTimeout(newtonTimerRef.current);
+      if (fragileFlashTimerRef.current) window.clearTimeout(fragileFlashTimerRef.current);
       if (disconnectFn) void disconnectFn();
     };
   }, [clearReplayTimers]);
@@ -748,10 +838,11 @@ function CantileverGame(): React.JSX.Element {
   );
 
   // Sprint F: Play Animated Ghost Replay of #1 Precision Leader
-  const startLeaderReplay = useCallback(() => {
-    const leader = community?.precisionLeader;
-    if (!leader || leader.blocks.length === 0) return;
+  const startGhostReplay = useCallback((leader: GhostBlueprint) => {
+    if (leader.blocks.length === 0) return;
 
+    setReplayGhost(leader);
+    replayGhostRef.current = leader;
     clearReplayTimers();
     if (!replayActiveRef.current) {
       savedRigRef.current = [...placedRef.current];
@@ -817,13 +908,13 @@ function CantileverGame(): React.JSX.Element {
       setReplayDone(true);
       soundEngine.playHoldPulse(4, leader.tiltDeg <= GOLD_TOLERANCE_DEG);
       speakNewton(
-        `u/${leader.username} locked ${leader.tiltDeg.toFixed(2)}°. Hit BEAT #1 to take the crown.`,
+        `${ghostName(leader)} locked ${leader.tiltDeg.toFixed(2)}°. Hit BEAT IT to take the crown.`,
         'challenge',
         5500
       );
     }, 320 + ordered.length * stepDelayMs + 1650);
     replayTimersRef.current.push(finishTid);
-  }, [community, clearReplayTimers, triggerSnapFx, triggerDropAnim, speakNewton]);
+  }, [clearReplayTimers, triggerSnapFx, triggerDropAnim, speakNewton]);
 
   const exitReplay = useCallback(
     (enterDuel: boolean) => {
@@ -853,9 +944,14 @@ function CantileverGame(): React.JSX.Element {
         setDuelActive(true);
         duelActiveRef.current = true;
         duelLeadRef.current = false;
-        setDuelTarget(null);
+        // Duel whoever was just replayed (leader keeps the default null target).
+        const foe = replayGhostRef.current;
+        const foeIsLeader = Boolean(
+          foe && community?.precisionLeader && foe.username === community.precisionLeader.username
+        );
+        setDuelTarget(foe && !foeIsLeader ? foe : null);
         setDuelVictory(null);
-        setOptimizeLeaderVisible(Boolean(community?.precisionLeader));
+        setOptimizeLeaderVisible(Boolean(foe ?? community?.precisionLeader));
         setPhysics((prev) => ({
           ...prev,
           equilibriumSeconds: 0,
@@ -897,24 +993,22 @@ function CantileverGame(): React.JSX.Element {
         steps += 1;
       }
 
-      // Advance tumbling debris particles smoothly
-      setFallingBlocks((prev) => {
-        if (prev.length === 0) return prev;
-        const next: FallingBlock[] = [];
-        for (const f of prev) {
-          const life = f.life - frameDelta;
-          if (life <= 0 || f.y > VIEW_H + 80) continue;
-          next.push({
-            ...f,
-            x: f.x + f.vx * frameDelta,
-            y: f.y + f.vy * frameDelta,
-            vy: f.vy + 780 * frameDelta,
-            rot: f.rot + f.vrot * frameDelta,
-            life,
-          });
-        }
-        return next;
-      });
+      // Ballistic tumbling debris: fixed 60Hz steps (vy += g*dt, rotation += omega*dt)
+      if (steps > 0) {
+        setFallingBlocks((prev) => {
+          if (prev.length === 0) return prev;
+          let bodies: TumbleBody[] = prev;
+          for (let s = 0; s < steps; s++) {
+            const advanced: TumbleBody[] = [];
+            for (const body of bodies) {
+              const nextBody = stepTumbleBody(body, FIXED_DT, PX_PER_M, VIEW_W, VIEW_H);
+              if (nextBody) advanced.push(nextBody);
+            }
+            bodies = advanced;
+          }
+          return bodies;
+        });
+      }
 
       if (steps > 0) {
         const wallNow = Date.now();
@@ -1032,33 +1126,31 @@ function CantileverGame(): React.JSX.Element {
 
             if (slip.slippedOut.length > 0) {
               const curPuzzle = puzzleRef.current;
-              const pScreenX = VIEW_W / 2 + curPuzzle.pivotX * PX_PER_M;
-              const rad = (next.angleDeg * Math.PI) / 180;
-              const cosT = Math.cos(rad);
-              const sinT = Math.sin(rad);
+              const geometry = {
+                pivotScreenX: VIEW_W / 2 + curPuzzle.pivotX * PX_PER_M,
+                pivotScreenY: PIVOT_SCREEN_Y,
+                pxPerM: PX_PER_M,
+                beamThicknessPx: BEAM_THICKNESS_PX,
+              };
 
-              const spawned: FallingBlock[] = [];
+              const spawned: TumbleBody[] = [];
               for (const item of slip.slippedOut) {
-                const spec = MATERIALS[item.block.material];
-                const localX = (item.block.x - curPuzzle.pivotX) * PX_PER_M;
-                const localY =
-                  -BEAM_THICKNESS_PX / 2 -
-                  (spec.height * PX_PER_M) / 2 -
-                  (item.block.tier === 1 ? 0.48 * PX_PER_M : 0);
+                const slideSpeed =
+                  1.15 + Math.max(0, Math.abs(next.angleDeg) - MATERIALS[item.block.material].slipThresholdDeg) * 0.28;
+                spawned.push(
+                  spawnTumbleBody({
+                    id: `${item.block.blockId}-${wallNow}-${Math.random()}`,
+                    block: item.block,
+                    pivotX: curPuzzle.pivotX,
+                    angleDeg: next.angleDeg,
+                    angularVelDeg: next.angularVelDeg,
+                    dir: item.dir,
+                    slideSpeedMps: slideSpeed,
+                    geometry,
+                  })
+                );
 
-                spawned.push({
-                  id: `${item.block.blockId}-${wallNow}-${Math.random()}`,
-                  material: item.block.material,
-                  x: pScreenX + localX * cosT - localY * sinT,
-                  y: PIVOT_SCREEN_Y + localX * sinT + localY * cosT,
-                  vx: item.dir * 165,
-                  vy: 45,
-                  rot: next.angleDeg,
-                  vrot: item.dir * 230,
-                  life: 1.4,
-                });
-
-                soundEngine.playTumble(item.block.material);
+                soundEngine.playClatter(item.block.material);
                 if (playModeRef.current === 'daily') {
                   // Fire-and-forget community "where Redditors failed" telemetry
                   void fetch('/api/telemetry/tip', {
@@ -1138,7 +1230,11 @@ function CantileverGame(): React.JSX.Element {
             const foeTilt = leaderTiltRef.current;
             const foeName = duelFoeNameRef.current;
             if (duelActiveRef.current && foeTilt !== null && foeName && lockedTilt < foeTilt) {
-              setDuelVictory({ username: foeName, delta: Number((foeTilt - lockedTilt).toFixed(2)) });
+              setDuelVictory({
+                username: foeName,
+                delta: Number((foeTilt - lockedTilt).toFixed(2)),
+                ...(duelFoeIsParRef.current ? { isPar: true } : {}),
+              });
             } else {
               setDuelVictory(null);
             }
@@ -1157,26 +1253,31 @@ function CantileverGame(): React.JSX.Element {
     return () => cancelAnimationFrame(rafId);
   }, [submitVerifiedSolution, showTumbleToast, speakNewton]);
 
+  /** Vernier micro-nudge: moves the selected block by `deltaUnits` on a 0.05 grid. */
   const nudgeSelectedBlock = useCallback(
-    (direction: -1 | 1) => {
+    (deltaUnits: number) => {
       if (!selectedBlockId || physics.isSolved || studioOpen || showNewtonIntro || replayActive) return;
       const current = placedRef.current.find((b) => b.blockId === selectedBlockId);
       if (!current) return;
 
-      const step = MATERIALS[current.material].snapStep;
       const candidate = resolveBlockPlacement(
         puzzleRef.current,
         placedRef.current,
         current.blockId,
         current.material,
-        current.x + direction * step
+        current.x + deltaUnits,
+        NUDGE_FINE
       );
       if (candidate && (candidate.x !== current.x || candidate.tier !== current.tier)) {
         clearOptimizeWait();
         placedTimestampsRef.current[candidate.blockId] = Date.now();
         slipTimersRef.current[candidate.blockId] = 0;
-        setPlaced((prev) => prev.map((b) => (b.blockId === candidate.blockId ? candidate : b)));
-        soundEngine.playNudge(step < 0.1);
+        const nextPlaced = placedRef.current.map((b) =>
+          b.blockId === candidate.blockId ? candidate : b
+        );
+        placedRef.current = nextPlaced;
+        setPlaced(nextPlaced);
+        soundEngine.playVernierClick(Math.abs(deltaUnits) <= NUDGE_FINE + 1e-9);
       }
     },
     [selectedBlockId, physics.isSolved, studioOpen, showNewtonIntro, replayActive, clearOptimizeWait]
@@ -1194,12 +1295,15 @@ function CantileverGame(): React.JSX.Element {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!selectedBlockId || physics.isSolved || studioOpen || showNewtonIntro || replayActive) return;
+      const target = e.target;
+      if (target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+      const step = e.shiftKey ? NUDGE_FINE : NUDGE_COARSE;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        nudgeSelectedBlock(-1);
+        nudgeSelectedBlock(-step);
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        nudgeSelectedBlock(1);
+        nudgeSelectedBlock(step);
       } else if (e.key === 'Backspace' || e.key === 'Delete') {
         e.preventDefault();
         removeSelectedBlock();
@@ -1265,11 +1369,26 @@ function CantileverGame(): React.JSX.Element {
       const pt = { x: rawPt.x, y: rawPt.y - liftSvg };
       const { beamX, distFromBeam } = svgPointToBeamMeters(pt.x, pt.y, physics.angleDeg);
       const isOverBeam = distFromBeam > -130 && distFromBeam < 70;
-      const preview = isOverBeam
-        ? resolveBlockPlacement(puzzle, placed, blockId, material, beamX)
-        : null;
+      const origin = placed.find((b) => b.blockId === blockId) ?? null;
+      // A tap on a placed block must not shift it: keep the original spot until the pointer moves.
+      const preview = origin
+        ? origin
+        : isOverBeam
+          ? resolveBlockPlacement(puzzle, placed, blockId, material, beamX)
+          : null;
       setSelectedBlockId(blockId);
-      setDrag({ touch: isTouch, blockId, material, pointerX: pt.x, pointerY: pt.y, preview });
+      setDrag({
+        touch: isTouch,
+        blockId,
+        material,
+        pointerX: pt.x,
+        pointerY: pt.y,
+        preview,
+        origin,
+        startX: rawPt.x,
+        startY: rawPt.y,
+        moved: !origin,
+      });
     },
     [
       clientToSvgCoords,
@@ -1295,6 +1414,9 @@ function CantileverGame(): React.JSX.Element {
       const isOverBeam = distFromBeam > -140 && distFromBeam < 75;
       setDrag((prev) => {
         if (!prev) return null;
+        const travelled = Math.hypot(rawPt.x - prev.startX, rawPt.y - prev.startY);
+        const moved = prev.moved || travelled > TAP_SLOP_SVG;
+        if (!moved) return { ...prev, pointerX: pt.x, pointerY: pt.y };
         const preview = isOverBeam
           ? resolveBlockPlacement(
               puzzleRef.current,
@@ -1304,13 +1426,18 @@ function CantileverGame(): React.JSX.Element {
               beamX
             )
           : null;
-        return { ...prev, pointerX: pt.x, pointerY: pt.y, preview };
+        return { ...prev, pointerX: pt.x, pointerY: pt.y, preview, moved: true };
       });
     };
 
     const handleUp = () => {
       setDrag((currentDrag) => {
         if (!currentDrag) return null;
+        if (!currentDrag.moved && currentDrag.origin) {
+          // Pure tap: just select the block so the Vernier bar appears.
+          soundEngine.playPickup();
+          return null;
+        }
         if (currentDrag.preview) {
           const nextBlock = currentDrag.preview;
           clearOptimizeWait();
@@ -1419,6 +1546,8 @@ function CantileverGame(): React.JSX.Element {
     setWarningIds([]);
     setBrakedIds([]);
     setFallingBlocks([]);
+    setFragileSnapAt(0);
+    setReplayGhost(null);
     setTumbleToast(null);
     slipTimersRef.current = {};
     placedTimestampsRef.current = {};
@@ -1444,7 +1573,7 @@ function CantileverGame(): React.JSX.Element {
     lastHoldStepRef.current = -1;
     awaitingOptimizeMoveRef.current = true;
     setAwaitingOptimizeMove(true);
-    const hasDailyLeader = playMode === 'daily' && Boolean(target ?? community?.precisionLeader);
+    const hasDailyLeader = playMode === 'daily' && Boolean(target ?? leader);
     setDuelActive(hasDailyLeader);
     duelActiveRef.current = hasDailyLeader;
     duelLeadRef.current = false;
@@ -1634,16 +1763,28 @@ function CantileverGame(): React.JSX.Element {
     absTilt <= BALANCE_TOLERANCE_DEG &&
     !physics.targetReached;
 
-  const leader = community?.precisionLeader ?? null;
+  // Master Architect Par Ghosts: permanent benchmarks computed from the rig geometry itself
+  const parGhosts = useMemo<GhostBlueprint[]>(
+    () => (playMode === 'daily' || playMode === 'practice' ? buildParGhosts(puzzle) : []),
+    [puzzle, playMode]
+  );
+  const newtonPar = parGhosts.find((g) => g.parTier === 'gold') ?? null;
+  // #1 leader: best real/seeded Reddit solve, falling back to the NEWTON par ghost on a cold start
+  const leader = community?.precisionLeader ?? (playMode === 'daily' ? newtonPar : null);
+  const startLeaderReplay = () => {
+    if (leader) startGhostReplay(leader);
+  };
   // Duel opponent: any chosen architect, otherwise the #1 precision leader
   const duelFoe = duelTarget ?? leader;
   const duelFoeIsLeader = Boolean(duelFoe && leader && duelFoe.username === leader.username);
   const duelFoeTilt = duelFoe?.tiltDeg ?? null;
   const duelFoeName = duelFoe?.username ?? null;
+  const duelFoeIsPar = Boolean(duelFoe?.isPar);
   useEffect(() => {
     leaderTiltRef.current = duelFoeTilt;
     duelFoeNameRef.current = duelFoeName;
-  }, [duelFoeTilt, duelFoeName]);
+    duelFoeIsParRef.current = duelFoeIsPar;
+  }, [duelFoeTilt, duelFoeName, duelFoeIsPar]);
   const showDuelBar =
     duelActive && playMode === 'daily' && Boolean(duelFoe) && !physics.isSolved && !replayActive;
   const beatingLeaderNow = Boolean(
@@ -1737,6 +1878,85 @@ function CantileverGame(): React.JSX.Element {
   const ringCircumference = 2 * Math.PI * ringRadius;
   const overhangValue = getMaxOverhang(puzzle, placed);
 
+  // Dynamic beam flex: a quadratic Bezier droop y = a * (x - pivot)^2 that deepens with total
+  // load and with the live angular acceleration (net torque). Capped so blocks ride cleanly.
+  const pivotLocalPx = puzzle.pivotX * PX_PER_M;
+  const beamHalfPx = puzzle.beamHalfLength * PX_PER_M;
+  let totalLoadKg = puzzle.beamMass + (puzzle.ballast?.mass ?? 0);
+  for (const load of puzzle.fixedLoads) totalLoadKg += load.mass;
+  for (const b of placed) totalLoadKg += MATERIALS[b.material].mass;
+  const flexPx = Math.min(
+    FLEX_MAX_PX,
+    Math.min(3.6, totalLoadKg * 0.2) + Math.min(2.2, Math.abs(physics.netTorque) * 0.012)
+  );
+  const flexA = flexPx / (beamHalfPx * beamHalfPx);
+  const sagAt = (xPx: number): number => flexA * (xPx - pivotLocalPx) * (xPx - pivotLocalPx);
+  const slopeDegAt = (xPx: number): number =>
+    (Math.atan(2 * flexA * (xPx - pivotLocalPx)) * 180) / Math.PI;
+  /** Transform that seats an element resting on the beam top at local x onto the flexed surface. */
+  const rideAt = (xPx: number): string => {
+    const sag = sagAt(xPx);
+    return `rotate(${slopeDegAt(xPx).toFixed(3)} ${xPx.toFixed(2)} ${(-BEAM_THICKNESS_PX / 2 + sag).toFixed(2)}) translate(0 ${sag.toFixed(2)})`;
+  };
+
+  // Fragile Span: derived overload state drives the stress cracks; the snap itself is timed below
+  const fragileZone = puzzle.fragileZone ?? null;
+  const fragileOverloadIds = fragileZone && !replayActive ? getFragileOverload(puzzle, placed) : [];
+  const fragileMassNow = fragileZone ? getFragileMass(puzzle, placed) : 0;
+  const fragileOverloadSig = fragileOverloadIds.join(',');
+  const fragileFlash = fragileSnapAt > 0;
+  const kitBadge = getKitBadge(puzzle);
+
+  // Overloading a Fragile Span: stress creak now, then the timber snaps and the heaviest
+  // overloading block(s) tumble off the beam with inherited beam velocity.
+  useEffect(() => {
+    if (!fragileOverloadSig || physics.isSolved) return;
+    soundEngine.playTimberCrack(false);
+    const timer = window.setTimeout(() => {
+      const cur = puzzleRef.current;
+      const { nextPlaced, dropped } = resolveFragileSpan(cur, placedRef.current);
+      if (dropped.length === 0) return;
+      const live = physicsRef.current;
+      const geometry = {
+        pivotScreenX: VIEW_W / 2 + cur.pivotX * PX_PER_M,
+        pivotScreenY: PIVOT_SCREEN_Y,
+        pxPerM: PX_PER_M,
+        beamThicknessPx: BEAM_THICKNESS_PX,
+      };
+      const stamp = Date.now();
+      const spawned = dropped.map((block) =>
+        spawnTumbleBody({
+          id: `${block.blockId}-frag-${stamp}-${Math.random()}`,
+          block,
+          pivotX: cur.pivotX,
+          angleDeg: live.angleDeg,
+          angularVelDeg: live.angularVelDeg,
+          dir: block.x >= cur.pivotX ? 1 : -1,
+          slideSpeedMps: 0.25,
+          geometry,
+        })
+      );
+      for (const block of dropped) delete slipTimersRef.current[block.blockId];
+      placedRef.current = nextPlaced;
+      setPlaced(nextPlaced);
+      setFallingBlocks((existing) => [...existing, ...spawned]);
+      const droppedIds = new Set(dropped.map((b) => b.blockId));
+      setSelectedBlockId((sel) => (sel && droppedIds.has(sel) ? null : sel));
+      soundEngine.playTimberCrack(true);
+      for (const block of dropped.slice(0, 2)) soundEngine.playClatter(block.material);
+      setFragileSnapAt(stamp);
+      if (fragileFlashTimerRef.current) window.clearTimeout(fragileFlashTimerRef.current);
+      fragileFlashTimerRef.current = window.setTimeout(() => setFragileSnapAt(0), 1600);
+      showTumbleToast(
+        `FRAGILE SPAN SNAPPED · MAX ${cur.fragileZone?.maxMass ?? 2.5}kg · ${dropped
+          .map((b) => MATERIALS[b.material].shortLabel)
+          .join('+')} DROPPED`
+      );
+      speakNewton('Timber has a limit. Move the heavy mass inboard of the cracked span.', 'quizzical', 4800);
+    }, 520);
+    return () => window.clearTimeout(timer);
+  }, [fragileOverloadSig, physics.isSolved, showTumbleToast, speakNewton]);
+
   const bubbleOffsetPx = Math.max(-72, Math.min(72, -physics.angleDeg * 7.2));
   const bubbleColor = isDeadLevel
     ? 'var(--accent-gold)'
@@ -1784,6 +2004,14 @@ function CantileverGame(): React.JSX.Element {
                 ? `COMMUNITY · ${activeCommunityRig.title} by u/${activeCommunityRig.author}`
                 : `SOLVER CHECK · ${puzzle.title}`}
           </span>
+          {playMode === 'practice' && (
+            <span
+              className="tabular-mono hidden rounded border px-1.5 py-0.5 text-[9.5px] font-bold sm:inline-block"
+              style={{ borderColor: 'var(--accent-brass)', color: 'var(--accent-brass)' }}
+            >
+              LAB · {puzzle.title.toUpperCase()} · UNRANKED
+            </span>
+          )}
           {playMode === 'daily' && puzzle.modifierLabel && (
             <span
               className="tabular-mono hidden rounded border px-1.5 py-0.5 text-[9.5px] font-bold lg:inline-block"
@@ -1834,6 +2062,19 @@ function CantileverGame(): React.JSX.Element {
               DAILY
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setLabOpen(true);
+              void telemetry.interaction({ action: 'open_lab_rigs' }).catch(() => {});
+            }}
+            title="LAB / RIGS: practice every mechanic without touching today's leaderboard"
+            className="tabular-mono cursor-pointer rounded border px-2 py-1 text-xs font-semibold transition hover:opacity-90"
+            style={{ borderColor: 'var(--accent-brass)', color: 'var(--accent-brass)' }}
+          >
+            LAB<span className="hidden sm:inline"> / RIGS</span>
+          </button>
 
           <button
             type="button"
@@ -1961,7 +2202,7 @@ function CantileverGame(): React.JSX.Element {
         )}
 
         {/* Sprint F: Animated #1 Ghost Replay Control Bar */}
-        {replayActive && leader && (
+        {replayActive && replayGhost && (
           <div
             className="tabular-mono absolute top-14 left-1/2 z-20 flex w-[92%] max-w-md -translate-x-1/2 flex-wrap items-center justify-between gap-2 rounded-lg border-2 px-3 py-1.5 text-[10px] font-bold shadow-lg sm:top-2.5 sm:w-auto"
             style={{
@@ -1976,14 +2217,14 @@ function CantileverGame(): React.JSX.Element {
               />
               <span style={{ color: 'var(--accent-emerald)' }}>
                 {replayDone
-                  ? `#1 u/${leader.username} · ${leader.tiltDeg.toFixed(2)}°`
-                  : `REPLAYING #1 u/${leader.username} · ${replayStep}/${replayTotal}`}
+                  ? `${replayGhost.isPar ? replayGhost.parLabel : '#1'} ${ghostName(replayGhost)} · ${replayGhost.tiltDeg.toFixed(2)}°`
+                  : `REPLAYING ${ghostName(replayGhost)} · ${replayStep}/${replayTotal}`}
               </span>
             </div>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={startLeaderReplay}
+                onClick={() => startGhostReplay(replayGhost)}
                 className="cursor-pointer rounded border border-current/25 px-2 py-0.5 transition hover:bg-current/10"
               >
                 ↻ AGAIN
@@ -1994,7 +2235,7 @@ function CantileverGame(): React.JSX.Element {
                 className="cursor-pointer rounded px-2 py-0.5 text-[#11151B] transition hover:brightness-110"
                 style={{ backgroundColor: 'var(--accent-gold)' }}
               >
-                BEAT #1 ↑
+                {replayGhost.isPar ? 'DUEL ⚔' : 'BEAT #1 ↑'}
               </button>
               <button
                 type="button"
@@ -2019,7 +2260,8 @@ function CantileverGame(): React.JSX.Element {
           >
             <div className="flex items-center justify-between gap-2 font-bold">
               <span style={{ color: 'var(--accent-emerald)' }}>
-                {duelFoeIsLeader && !duelTarget ? '#1 ' : 'DUEL '}u/{duelFoe.username} ·{' '}
+                {duelFoe.isPar ? 'PAR ' : duelFoeIsLeader && !duelTarget ? '#1 ' : 'DUEL '}
+                {ghostName(duelFoe)} ·{' '}
                 {duelFoe.tiltDeg.toFixed(2)}°
               </span>
               <span
@@ -2029,7 +2271,7 @@ function CantileverGame(): React.JSX.Element {
                 }}
               >
                 {beatingLeaderNow
-                  ? `⚡ BEATING ${duelFoeIsLeader && !duelTarget ? '#1' : `u/${duelFoe.username}`} (${absTilt.toFixed(2)}°) · HOLD!`
+                  ? `⚡ BEATING ${duelFoeIsLeader && !duelTarget ? '#1' : ghostName(duelFoe)} (${absTilt.toFixed(2)}°) · HOLD!`
                   : awaitingOptimizeMove
                     ? 'NUDGE TO START DUEL'
                     : `YOU ${absTilt.toFixed(2)}° (${(absTilt - duelFoe.tiltDeg) >= 0 ? '+' : ''}${(absTilt - duelFoe.tiltDeg).toFixed(2)}°)`}
@@ -2055,16 +2297,14 @@ function CantileverGame(): React.JSX.Element {
               >
                 {optimizeLeaderVisible ? 'HIDE GHOST' : 'GHOST'}
               </button>
-              {duelFoeIsLeader && (
-                <button
-                  type="button"
-                  onClick={startLeaderReplay}
-                  className="cursor-pointer rounded border px-1.5 py-0.5 text-[9px] font-bold transition hover:opacity-90"
-                  style={{ borderColor: 'var(--accent-emerald)', color: 'var(--accent-emerald)' }}
-                >
-                  ▶ WATCH #1
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => startGhostReplay(duelFoe)}
+                className="cursor-pointer rounded border px-1.5 py-0.5 text-[9px] font-bold transition hover:opacity-90"
+                style={{ borderColor: 'var(--accent-emerald)', color: 'var(--accent-emerald)' }}
+              >
+                {duelFoeIsLeader && !duelTarget ? '▶ WATCH #1' : '▶ WATCH'}
+              </button>
             </div>
           </div>
         )}
@@ -2278,6 +2518,16 @@ function CantileverGame(): React.JSX.Element {
                 strokeOpacity="0.65"
               />
             </pattern>
+            <pattern
+              id="fragile-hatch"
+              width="7"
+              height="7"
+              patternTransform="rotate(30 0 0)"
+              patternUnits="userSpaceOnUse"
+            >
+              <line x1="0" y1="0" x2="0" y2="7" stroke="#D9B27A" strokeWidth="1.1" strokeOpacity="0.55" />
+              <line x1="0" y1="3.5" x2="7" y2="3.5" stroke="#D9B27A" strokeWidth="0.8" strokeOpacity="0.4" />
+            </pattern>
             <radialGradient id="steel-ball-grad" cx="35%" cy="32%" r="68%">
               <stop offset="0%" stopColor="#E9EFF5" />
               <stop offset="48%" stopColor="#8D9BAC" />
@@ -2286,33 +2536,42 @@ function CantileverGame(): React.JSX.Element {
           </defs>
 
           {/* Animated Crosswind Gust Streaks */}
-          {puzzle.wind && physics.windIntensity > 0.05 && (
-            <g pointerEvents="none" opacity={physics.windIntensity * (physics.windDamped ? 0.32 : 0.78)}>
-              {[86, 134, 178, 224].map((yPos, idx) => {
-                const dir = puzzle.wind?.direction ?? 1;
-                const speed = dir * ((physics.simTime * (260 + idx * 45)) % 920);
-                const xStart =
-                  dir > 0
-                    ? ((speed + idx * 190) % 920) - 100
-                    : 880 - ((-speed + idx * 190) % 920);
-                const len = 72 + (idx % 2) * 34;
-                return (
-                  <g key={yPos}>
-                    <line
-                      x1={xStart}
-                      y1={yPos}
-                      x2={xStart + dir * len}
-                      y2={yPos + 14}
+          {puzzle.wind && physics.windIntensity > 0.03 && !physics.isSolved && (() => {
+            // Streak travel is the exact integral of the live gust envelope, so streak speed
+            // tracks gust force and opacity tracks intensity (damper-reduced when damped).
+            const wind = puzzle.wind;
+            const period = wind.periodSec;
+            const cycles = Math.floor(physics.simTime / period);
+            const phase = (physics.simTime % period) / period;
+            const inGust = Math.max(0, Math.min(phase, 0.64) - 0.14);
+            const envelopeIntegral =
+              phase <= 0.14
+                ? 0
+                : (0.5 / Math.PI) * (1 - Math.cos((Math.PI * inGust) / 0.5));
+            const travelPx = (cycles / Math.PI + envelopeIntegral) * period * 560;
+            const strength = physics.windIntensity * (physics.windDamped ? 0.32 : 1);
+            const lanes = [74, 108, 142, 176, 210, 252, 284];
+            return (
+              <g pointerEvents="none" opacity={Math.min(0.85, strength * 0.85)}>
+                {lanes.map((yPos, idx) => {
+                  const span = VIEW_W + 280;
+                  const offset = (idx * 173 + travelPx * (0.8 + (idx % 3) * 0.17)) % span;
+                  const xStart = wind.direction > 0 ? offset - 140 : VIEW_W + 140 - offset;
+                  const len = (46 + (idx % 3) * 26) * (0.55 + physics.windIntensity * 0.7);
+                  return (
+                    <path
+                      key={yPos}
+                      d={`M${xStart.toFixed(1)},${yPos} q${(wind.direction * len * 0.5).toFixed(1)},${idx % 2 === 0 ? -5 : 5} ${(wind.direction * len).toFixed(1)},${(idx % 2 === 0 ? -2 : 2)}`}
+                      fill="none"
                       stroke={physics.windDamped ? 'var(--accent-emerald)' : 'var(--accent-terracotta)'}
-                      strokeWidth={1.6}
+                      strokeWidth={1.4 + (idx % 2) * 0.5}
                       strokeLinecap="round"
-                      strokeDasharray="18 10"
                     />
-                  </g>
-                );
-              })}
-            </g>
-          )}
+                  );
+                })}
+              </g>
+            );
+          })()}
 
           {/* Baseline horizontal level reference */}
           <line
@@ -2503,12 +2762,16 @@ function CantileverGame(): React.JSX.Element {
 
             {/* Primary Architectural Beam */}
             <g transform={`translate(${-puzzle.pivotX * PX_PER_M}, 0)`}>
-              <rect
-                x={beamLeftPx}
-                y={-BEAM_THICKNESS_PX / 2}
-                width={beamWidthPx}
-                height={BEAM_THICKNESS_PX}
-                rx={2}
+              <path
+                d={flexBandPath(
+                  beamLeftPx,
+                  beamLeftPx + beamWidthPx,
+                  -BEAM_THICKNESS_PX / 2,
+                  BEAM_THICKNESS_PX / 2,
+                  pivotLocalPx,
+                  flexA
+                )}
+                strokeLinejoin="round"
                 fill={darkMode ? '#2C3542' : '#262420'}
                 stroke={
                   replayActive
@@ -2522,6 +2785,91 @@ function CantileverGame(): React.JSX.Element {
                 strokeWidth={absTilt > 17.5 || replayActive ? 2.2 : 1.5}
               />
 
+              {/* Fragile Span: timber cross-hatching, MAX stencil, stress cracks when overloaded */}
+              {fragileZone && (() => {
+                const fx0 = fragileZone.start * PX_PER_M;
+                const fx1 = fragileZone.end * PX_PER_M;
+                const stressed = fragileOverloadIds.length > 0 || fragileFlash;
+                const mid = (fx0 + fx1) / 2;
+                const top = -BEAM_THICKNESS_PX / 2;
+                const crackY = (x: number): number => sagAt(x);
+                // Deterministic jagged crack lines across the whole segment
+                const crackSeeds = [0.08, 0.27, 0.46, 0.63, 0.81];
+                const crackPath = (seed: number, row: number): string => {
+                  let d = '';
+                  const steps = 7;
+                  for (let i = 0; i <= steps; i++) {
+                    const t = i / steps;
+                    const x = fx0 + (fx1 - fx0) * Math.min(1, Math.max(0, seed + (t - 0.5) * 0.28));
+                    const zig = (i % 2 === 0 ? -1 : 1) * (3.2 + ((i * 7 + row * 3) % 4));
+                    const y = top + 2 + t * (BEAM_THICKNESS_PX - 4) + zig * 0.5 + crackY(x);
+                    d += `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)} `;
+                  }
+                  return d;
+                };
+                return (
+                  <g pointerEvents="none">
+                    <path
+                      d={flexBandPath(fx0, fx1, top, BEAM_THICKNESS_PX / 2, pivotLocalPx, flexA)}
+                      fill="url(#fragile-hatch)"
+                      fillOpacity={stressed ? 0.95 : 0.7}
+                      stroke="#D9B27A"
+                      strokeOpacity={0.75}
+                      strokeWidth={1}
+                      strokeDasharray="5 3"
+                    />
+                    <text
+                      x={mid}
+                      y={3 + crackY(mid)}
+                      textAnchor="middle"
+                      fill={stressed ? '#FF8A6B' : '#F5E3C0'}
+                      stroke="#1A1612"
+                      strokeWidth={2.2}
+                      paintOrder="stroke"
+                      fontSize={8.5}
+                      fontWeight={800}
+                      letterSpacing={1.2}
+                      className="tabular-mono"
+                    >
+                      MAX {fragileZone.maxMass}kg
+                    </text>
+                    <text
+                      x={mid}
+                      y={BEAM_THICKNESS_PX / 2 + (puzzle.ballast ? 33 : 23) + crackY(mid)}
+                      textAnchor="middle"
+                      fill={stressed ? 'var(--accent-terracotta)' : '#C9A56E'}
+                      fontSize={8}
+                      fontWeight={700}
+                      className="tabular-mono"
+                    >
+                      ⚠ FRAGILE SPAN · {fragileMassNow.toFixed(1)}/{fragileZone.maxMass}kg
+                    </text>
+                    {stressed && (
+                      <g className="stress-crack">
+                        {crackSeeds.map((seed, row) => (
+                          <path
+                            key={seed}
+                            d={crackPath(seed, row)}
+                            fill="none"
+                            stroke="#FFD9B8"
+                            strokeWidth={1.4}
+                            strokeLinejoin="miter"
+                            strokeLinecap="square"
+                          />
+                        ))}
+                        <path
+                          d={crackPath(0.5, 9)}
+                          fill="none"
+                          stroke="var(--accent-terracotta)"
+                          strokeWidth={2.2}
+                          strokeLinejoin="miter"
+                        />
+                      </g>
+                    )}
+                  </g>
+                );
+              })()}
+
               {/* Recessed Rolling Steel Ballast Rail & Sphere */}
               {puzzle.ballast && (() => {
                 const rx = puzzle.ballast.railStartX * PX_PER_M;
@@ -2531,21 +2879,23 @@ function CantileverGame(): React.JSX.Element {
                 const rollDeg = (physics.ballastX - puzzle.ballast.initialX) * 240;
                 return (
                   <g pointerEvents="none">
-                    <rect
-                      x={rx - 6}
-                      y={BEAM_THICKNESS_PX / 2 + 1}
-                      width={rw + 12}
-                      height={14}
-                      rx={7}
+                    <path
+                      d={flexBandPath(
+                        rx - 6,
+                        rx + rw + 6,
+                        BEAM_THICKNESS_PX / 2 + 1,
+                        BEAM_THICKNESS_PX / 2 + 15,
+                        pivotLocalPx,
+                        flexA
+                      )}
+                      strokeLinejoin="round"
                       fill={darkMode ? '#18202B' : '#DBD3C3'}
                       stroke="var(--accent-brass)"
                       strokeWidth={1.3}
                     />
-                    <line
-                      x1={rx}
-                      y1={by}
-                      x2={rx + rw}
-                      y2={by}
+                    <path
+                      d={`M${rx},${by + sagAt(rx)} Q${rx + rw / 2},${by + flexA * (rx - pivotLocalPx) * (rx + rw - pivotLocalPx)} ${rx + rw},${by + sagAt(rx + rw)}`}
+                      fill="none"
                       stroke="currentColor"
                       strokeOpacity={0.35}
                       strokeWidth={2}
@@ -2561,7 +2911,7 @@ function CantileverGame(): React.JSX.Element {
                     />
                     <rect
                       x={rx - 5}
-                      y={BEAM_THICKNESS_PX / 2 + 3}
+                      y={BEAM_THICKNESS_PX / 2 + 3 + sagAt(rx)}
                       width={4}
                       height={10}
                       rx={1}
@@ -2569,13 +2919,13 @@ function CantileverGame(): React.JSX.Element {
                     />
                     <rect
                       x={rx + rw + 1}
-                      y={BEAM_THICKNESS_PX / 2 + 3}
+                      y={BEAM_THICKNESS_PX / 2 + 3 + sagAt(rx + rw)}
                       width={4}
                       height={10}
                       rx={1}
                       fill="var(--accent-terracotta)"
                     />
-                    <g transform={`translate(${bx}, ${by}) rotate(${rollDeg})`}>
+                    <g transform={`translate(${bx}, ${by + sagAt(bx)}) rotate(${rollDeg})`}>
                       <circle
                         r={8.5}
                         fill="url(#steel-ball-grad)"
@@ -2595,12 +2945,16 @@ function CantileverGame(): React.JSX.Element {
                 const zw = (zone.endX - zone.startX) * PX_PER_M;
                 return (
                   <g key={zone.id} pointerEvents="none">
-                    <rect
-                      x={zx}
-                      y={-BEAM_THICKNESS_PX / 2 - 6}
-                      width={zw}
-                      height={BEAM_THICKNESS_PX + 6}
-                      rx={2}
+                    <path
+                      d={flexBandPath(
+                        zx,
+                        zx + zw,
+                        -BEAM_THICKNESS_PX / 2 - 6,
+                        BEAM_THICKNESS_PX / 2,
+                        pivotLocalPx,
+                        flexA
+                      )}
+                      strokeLinejoin="round"
                       fill="url(#no-build-hatch)"
                       stroke="var(--accent-terracotta)"
                       strokeWidth={1.25}
@@ -2623,7 +2977,7 @@ function CantileverGame(): React.JSX.Element {
 
               {/* Meter Ruler Ticks Along Beam */}
               {[-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5].map((m) => (
-                <g key={m} transform={`translate(${m * PX_PER_M}, 0)`}>
+                <g key={m} transform={`translate(${m * PX_PER_M}, ${sagAt(m * PX_PER_M).toFixed(2)})`}>
                   <line
                     x1={0}
                     y1={-BEAM_THICKNESS_PX / 2}
@@ -2649,6 +3003,7 @@ function CantileverGame(): React.JSX.Element {
 
               {/* Center-of-Mass Plumb Marker */}
               <polygon
+                transform={`translate(0 ${sagAt(physics.centerOfMassX * PX_PER_M).toFixed(2)})`}
                 points={`${physics.centerOfMassX * PX_PER_M},${puzzle.ballast ? 25 : 10} ${physics.centerOfMassX * PX_PER_M - 5},${puzzle.ballast ? 33 : 18} ${physics.centerOfMassX * PX_PER_M + 5},${puzzle.ballast ? 33 : 18}`}
                 fill={tiltStatusColor}
               />
@@ -2724,7 +3079,7 @@ function CantileverGame(): React.JSX.Element {
                           const baseOffset = gb.tier === 0 ? 0 : 0.48 * PX_PER_M;
                           const y = -BEAM_THICKNESS_PX / 2 - h - baseOffset;
                           return (
-                            <g key={`${ghost.username}-${gb.blockId}`}>
+                            <g key={`${ghost.username}-${gb.blockId}`} transform={rideAt(gb.x * PX_PER_M)}>
                               <rect
                                 x={x}
                                 y={y}
@@ -2767,7 +3122,7 @@ function CantileverGame(): React.JSX.Element {
                 const x = load.x * PX_PER_M - w / 2;
                 const y = -BEAM_THICKNESS_PX / 2 - h;
                 return (
-                  <g key={load.id}>
+                  <g key={load.id} transform={rideAt(load.x * PX_PER_M)}>
                     <rect
                       x={x}
                       y={y}
@@ -2938,7 +3293,7 @@ function CantileverGame(): React.JSX.Element {
                 const baseOffset = block.tier === 0 ? 0 : 0.48 * PX_PER_M;
                 const y = -BEAM_THICKNESS_PX / 2 - h - baseOffset;
                 const isSelected = selectedBlockId === block.blockId;
-                const isBeingDragged = drag?.blockId === block.blockId;
+                const isBeingDragged = drag?.blockId === block.blockId && drag.moved;
                 const isSlipping = warningSet.has(block.blockId);
                 const isBraked = brakedSet.has(block.blockId);
                 const isDropping = recentDropId === block.blockId;
@@ -2947,8 +3302,8 @@ function CantileverGame(): React.JSX.Element {
                 const thudPx = 1.5 + Math.max(0, Math.min(1, (spec.mass - 1) / 3));
 
                 return (
+                  <g key={block.blockId} transform={rideAt(block.x * PX_PER_M)}>
                   <g
-                    key={block.blockId}
                     className={
                       isSlipping
                         ? 'slip-shake'
@@ -3006,14 +3361,32 @@ function CantileverGame(): React.JSX.Element {
                           ? 'var(--accent-emerald)'
                           : isSlipping
                             ? 'var(--accent-terracotta)'
-                            : isSelected
-                              ? 'var(--accent-emerald)'
-                              : darkMode
-                                ? spec.strokeDark
-                                : spec.strokeLight
+                            : darkMode
+                              ? spec.strokeDark
+                              : spec.strokeLight
                       }
-                      strokeWidth={isSelected || isSlipping || replayActive ? 2.5 : 1.5}
+                      strokeWidth={isSlipping || replayActive ? 2.5 : 1.5}
                     />
+
+                    {/* Brass selection bracket: crisp corner brackets + center index ticks */}
+                    {isSelected && !replayActive && !physics.isSolved && (
+                      <g pointerEvents="none">
+                        <path
+                          d={`M${x - 4},${y + 7} V${y - 4} H${x + 7} M${x + w - 7},${y - 4} H${x + w + 4} V${y + 7} M${x + w + 4},${y + h - 7} V${y + h + 4} H${x + w - 7} M${x + 7},${y + h + 4} H${x - 4} V${y + h - 7}`}
+                          fill="none"
+                          stroke="var(--accent-brass)"
+                          strokeWidth={2.6}
+                          strokeLinecap="square"
+                          strokeLinejoin="miter"
+                        />
+                        <path
+                          d={`M${block.x * PX_PER_M},${y - 4} v-5 M${block.x * PX_PER_M},${y + h + 4} v5`}
+                          stroke="var(--accent-brass)"
+                          strokeWidth={1.6}
+                          strokeLinecap="square"
+                        />
+                      </g>
+                    )}
 
                     {block.material === 'brass' && (
                       <line
@@ -3118,6 +3491,7 @@ function CantileverGame(): React.JSX.Element {
                       {spec.shortLabel} {spec.mass}kg
                     </text>
                   </g>
+                  </g>
                 );
               })}
 
@@ -3130,17 +3504,24 @@ function CantileverGame(): React.JSX.Element {
                 const x = p.x * PX_PER_M - w / 2;
                 const baseOffset = p.tier === 0 ? 0 : 0.48 * PX_PER_M;
                 const y = -BEAM_THICKNESS_PX / 2 - h - baseOffset;
+                const wouldCrack =
+                  fragileZone !== null &&
+                  getFragileOverload(puzzle, [
+                    ...placed.filter((b) => b.blockId !== p.blockId),
+                    p,
+                  ]).length > 0;
+                const previewColor = wouldCrack ? 'var(--accent-terracotta)' : 'var(--accent-emerald)';
                 return (
-                  <g pointerEvents="none">
+                  <g pointerEvents="none" transform={rideAt(p.x * PX_PER_M)}>
                     <rect
                       x={x}
                       y={y}
                       width={w}
                       height={h}
                       rx={3}
-                      fill="var(--accent-emerald)"
+                      fill={previewColor}
                       fillOpacity={0.2}
-                      stroke="var(--accent-emerald)"
+                      stroke={previewColor}
                       strokeDasharray="4 3"
                       strokeWidth={2}
                     />
@@ -3148,11 +3529,12 @@ function CantileverGame(): React.JSX.Element {
                       x={p.x * PX_PER_M}
                       y={y - 6}
                       textAnchor="middle"
-                      fill="var(--accent-emerald)"
+                      fill={previewColor}
                       fontSize={9.5}
                       fontWeight={700}
                       className="tabular-mono"
                     >
+                      {wouldCrack ? 'OVER MAX · WILL SNAP · ' : ''}
                       {p.x >= 0 ? '+' : ''}
                       {p.x.toFixed(spec.snapStep < 0.1 ? 2 : 1)}m
                     </text>
@@ -3170,8 +3552,8 @@ function CantileverGame(): React.JSX.Element {
             return (
               <g
                 key={fb.id}
-                transform={`translate(${fb.x}, ${fb.y}) rotate(${fb.rot})`}
-                opacity={Math.max(0, Math.min(1, fb.life))}
+                transform={`translate(${fb.x.toFixed(2)}, ${fb.y.toFixed(2)}) rotate(${fb.rot.toFixed(2)})`}
+                opacity={Math.max(0, Math.min(1, fb.alpha))}
                 pointerEvents="none"
               >
                 <rect
@@ -3200,7 +3582,7 @@ function CantileverGame(): React.JSX.Element {
           })}
 
           {/* Touch Only: Brass Plumb Line + Target Reticle from the lifted block to the beam */}
-          {drag?.touch && (() => {
+          {drag?.touch && drag.moved && (() => {
             const spec = MATERIALS[drag.material];
             const h = spec.height * PX_PER_M;
             const theta = (physics.angleDeg * Math.PI) / 180;
@@ -3251,7 +3633,7 @@ function CantileverGame(): React.JSX.Element {
           })()}
 
           {/* Floating Block Following Pointer During Drag */}
-          {drag && (() => {
+          {drag && drag.moved && (() => {
             const spec = MATERIALS[drag.material];
             const w = spec.width * PX_PER_M;
             const h = spec.height * PX_PER_M;
@@ -3286,52 +3668,86 @@ function CantileverGame(): React.JSX.Element {
         {/* On-Screen Mobile & Desktop Precision Nudge Bar */}
         {selectedBlock && !physics.isSolved && !replayActive && !drag ? (
           <div
-            className="tabular-mono absolute bottom-2 left-1/2 z-10 flex max-w-[96%] -translate-x-1/2 items-center gap-1.5 rounded-md border border-current/25 px-2 py-1.5 text-[10.5px] shadow-md sm:px-2.5 sm:text-[11px]"
-            style={{ backgroundColor: 'var(--paper-surface)' }}
+            role="group"
+            aria-label="Vernier micro-nudge caliper"
+            className="tabular-mono absolute bottom-2 left-1/2 z-10 flex max-w-[98%] -translate-x-1/2 flex-col items-stretch gap-1 rounded-md border-2 px-2 py-1.5 shadow-lg sm:px-2.5"
+            style={{
+              backgroundColor: 'var(--paper-surface)',
+              borderColor: 'var(--accent-brass)',
+            }}
           >
-            <span className="font-bold opacity-80">
-              {MATERIALS[selectedBlock.material].shortLabel}{' '}
-              {selectedBlock.x >= 0 ? '+' : ''}
-              {selectedBlock.x.toFixed(MATERIALS[selectedBlock.material].snapStep < 0.1 ? 2 : 1)}m
-            </span>
-            {MATERIALS[selectedBlock.material].snapStep < 0.1 && (
-              <span
-                className="hidden rounded px-1 py-0.5 text-[9px] font-bold text-white sm:inline"
-                style={{ backgroundColor: 'var(--accent-gold)' }}
-              >
-                MICRO
+            <div className="flex items-center justify-between gap-2 text-[10px] sm:text-[10.5px]">
+              <span className="font-bold tracking-wide" style={{ color: 'var(--accent-brass)' }}>
+                VERNIER · {MATERIALS[selectedBlock.material].shortLabel}
               </span>
-            )}
-            <button
-              type="button"
-              onClick={() => nudgeSelectedBlock(-1)}
-              className="cursor-pointer rounded border border-current/25 px-2 py-0.5 font-bold transition hover:bg-current/10 active:scale-95"
-            >
-              ◀ -{MATERIALS[selectedBlock.material].snapStep}m
-            </button>
-            <button
-              type="button"
-              onClick={() => nudgeSelectedBlock(1)}
-              className="cursor-pointer rounded border border-current/25 px-2 py-0.5 font-bold transition hover:bg-current/10 active:scale-95"
-            >
-              +{MATERIALS[selectedBlock.material].snapStep}m ▶
-            </button>
-            <button
-              type="button"
-              onClick={removeSelectedBlock}
-              className="cursor-pointer rounded border px-2 py-0.5 font-semibold transition hover:opacity-85"
-              style={{
-                borderColor: 'var(--accent-terracotta)',
-                color: 'var(--accent-terracotta)',
-              }}
-            >
-              REMOVE
-            </button>
+              <span className="font-bold">
+                {selectedBlock.x >= 0 ? '+' : ''}
+                {selectedBlock.x.toFixed(2)}m
+              </span>
+              <span className="hidden opacity-60 sm:inline">← → 0.25 · SHIFT 0.05</span>
+            </div>
+            <svg viewBox="0 0 200 8" className="h-2 w-full" aria-hidden="true">
+              {Array.from({ length: 41 }, (_, i) => (
+                <line
+                  key={i}
+                  x1={i * 5}
+                  y1={i % 5 === 0 ? 0 : 3}
+                  x2={i * 5}
+                  y2={8}
+                  stroke="var(--accent-brass)"
+                  strokeOpacity={i % 5 === 0 ? 0.9 : 0.45}
+                  strokeWidth={i % 5 === 0 ? 1.2 : 0.8}
+                />
+              ))}
+              <line
+                x1={100 + Math.max(-95, Math.min(95, (selectedBlock.x / puzzle.beamHalfLength) * 95))}
+                y1={0}
+                x2={100 + Math.max(-95, Math.min(95, (selectedBlock.x / puzzle.beamHalfLength) * 95))}
+                y2={8}
+                stroke="var(--accent-emerald)"
+                strokeWidth={2}
+              />
+            </svg>
+            <div className="flex items-center justify-center gap-1 text-[12px] sm:gap-1.5 sm:text-[12.5px]">
+              {(
+                [
+                  { label: '◀◀', delta: -NUDGE_COARSE, title: `Nudge -${NUDGE_COARSE}` },
+                  { label: '◀', delta: -NUDGE_FINE, title: `Nudge -${NUDGE_FINE}` },
+                  { label: '▶', delta: NUDGE_FINE, title: `Nudge +${NUDGE_FINE}` },
+                  { label: '▶▶', delta: NUDGE_COARSE, title: `Nudge +${NUDGE_COARSE}` },
+                ] as Array<{ label: string; delta: number; title: string }>
+              ).map((btn) => (
+                <button
+                  key={btn.label}
+                  type="button"
+                  title={btn.title}
+                  aria-label={btn.title}
+                  onClick={() => nudgeSelectedBlock(btn.delta)}
+                  className="min-w-[2.6rem] cursor-pointer rounded border-2 px-2.5 py-1 font-bold transition hover:bg-current/10 active:translate-y-px active:scale-95 sm:min-w-[2.9rem]"
+                  style={{ borderColor: 'var(--accent-brass)', color: 'var(--accent-brass)' }}
+                >
+                  {btn.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                title="Remove block"
+                aria-label="Remove block"
+                onClick={removeSelectedBlock}
+                className="min-w-[2.6rem] cursor-pointer rounded border-2 px-2.5 py-1 font-bold transition hover:opacity-85 active:scale-95"
+                style={{
+                  borderColor: 'var(--accent-terracotta)',
+                  color: 'var(--accent-terracotta)',
+                }}
+              >
+                ✕
+              </button>
+            </div>
           </div>
         ) : (
           <div className="tabular-mono pointer-events-none absolute bottom-2 left-1/2 w-[94%] -translate-x-1/2 text-center text-[10.5px] opacity-65 sm:text-[11px]">
-            {replayActive && leader
-              ? `LIVE GHOST REPLAY · u/${leader.username} · ${leader.blocks.length} BLOCKS · ${leader.tiltDeg.toFixed(2)}°`
+            {replayActive && replayGhost
+              ? `LIVE GHOST REPLAY · ${ghostName(replayGhost)} · ${replayGhost.blocks.length} BLOCKS · ${replayGhost.tiltDeg.toFixed(2)}°`
               : physics.isSolved
                 ? playMode === 'creator-test'
                   ? 'SOLVER VERIFIED · READY TO PUBLISH TO COMMUNITY RIGS'
@@ -3347,7 +3763,11 @@ function CantileverGame(): React.JSX.Element {
                       HOLD_REQUIRED_SECONDS - physics.equilibriumSeconds
                     ).toFixed(1)}s`
                   : placed.length === 0
-                    ? puzzle.ballast
+                    ? puzzle.kit && puzzle.kit !== 'standard'
+                      ? `${KITS[puzzle.kit].name} · ${KITS[puzzle.kit].rule.toUpperCase()}`
+                      : puzzle.fragileZone
+                        ? `FRAGILE SPAN · MAX ${puzzle.fragileZone.maxMass}kg INSIDE THE TIMBER SEGMENT`
+                        : puzzle.ballast
                       ? 'TAME THE ROLLING STEEL BALLAST · USE DMP TO DAMP SWAY'
                       : puzzle.noBuildZones?.length
                         ? 'BRIDGE OVER NO-BUILD WITH CEDAR · COUNTERWEIGHT TO CENTER BUBBLE'
@@ -3442,7 +3862,11 @@ function CantileverGame(): React.JSX.Element {
                   <div className="flex items-start justify-between border-b border-current/15 pb-3">
                     <div>
                       <div className="tabular-mono text-[10px] tracking-[0.2em] opacity-60">
-                        {playMode === 'daily' ? 'BLUEPRINT CERTIFIED' : 'COMMUNITY RIG SOLVED'}
+                        {playMode === 'daily'
+                          ? 'BLUEPRINT CERTIFIED'
+                          : playMode === 'practice'
+                            ? 'PRACTICE RIG CLEARED · NOT ON LEADERBOARD'
+                            : 'COMMUNITY RIG SOLVED'}
                       </div>
                       <h2 className="tabular-mono mt-0.5 text-base font-bold">
                         {playMode === 'daily'
@@ -3533,7 +3957,8 @@ function CantileverGame(): React.JSX.Element {
                         backgroundColor: 'var(--paper-surface)',
                       }}
                     >
-                      ⚔️ VICTORY OVER u/{duelVictory.username} (-{duelVictory.delta.toFixed(2)}°)
+                      ⚔️ VICTORY OVER {duelVictory.isPar ? duelVictory.username : `u/${duelVictory.username}`}{' '}
+                      (-{duelVictory.delta.toFixed(2)}°)
                     </div>
                   )}
 
@@ -3618,10 +4043,58 @@ function CantileverGame(): React.JSX.Element {
                             color: 'var(--accent-emerald)',
                           }}
                         >
-                          ▶ WATCH #1 REPLAY (u/{leader.username} · {leader.tiltDeg.toFixed(2)}°)
+                          ▶ WATCH {community?.precisionLeader ? '#1 ' : ''}REPLAY ({ghostName(leader)} ·{' '}
+                          {leader.tiltDeg.toFixed(2)}°)
                         </button>
                       )}
                     </>
+                  )}
+
+                  {playMode === 'daily' && parGhosts.length > 0 && (
+                    <div
+                      className="mb-2 rounded border px-2 py-1.5"
+                      style={{ borderColor: 'var(--accent-brass)', backgroundColor: 'var(--paper-surface)' }}
+                    >
+                      <div
+                        className="tabular-mono mb-1 flex items-center justify-between text-[9px] font-bold tracking-[0.16em]"
+                        style={{ color: 'var(--accent-brass)' }}
+                      >
+                        <span>MASTER ARCHITECT PAR · ALWAYS ON</span>
+                        <span className="opacity-70">STAFF GHOSTS</span>
+                      </div>
+                      <ul>
+                        {parGhosts.map((ghost) => (
+                          <li
+                            key={ghost.username}
+                            className="flex items-center gap-1.5 border-b border-current/10 py-1 text-[10px] last:border-b-0"
+                          >
+                            {renderParBadge(ghost.parTier ?? 'bronze')}
+                            <span className="tabular-mono min-w-0 flex-1 truncate font-bold">
+                              {ghost.username}
+                              <span className="ml-1 font-semibold opacity-60">
+                                {ghost.parLabel} · ~{ghost.tiltDeg.toFixed(2)}°
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => startGhostReplay(ghost)}
+                              className="tabular-mono cursor-pointer rounded border px-1.5 py-0.5 text-[9.5px] font-bold transition hover:opacity-90"
+                              style={{ borderColor: 'var(--accent-emerald)', color: 'var(--accent-emerald)' }}
+                            >
+                              ▶ WATCH
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => beginDuel(ghost)}
+                              className="tabular-mono cursor-pointer rounded border px-1.5 py-0.5 text-[9.5px] font-bold transition hover:opacity-90"
+                              style={{ borderColor: 'var(--accent-gold)', color: 'var(--accent-gold)' }}
+                            >
+                              ⚔ DUEL
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
                   )}
 
                   {playMode === 'daily' && community && community.sampleGhosts.length > 0 && (
@@ -3659,7 +4132,7 @@ function CantileverGame(): React.JSX.Element {
                                 >
                                   <span className="w-5 opacity-60">#{idx + 1}</span>
                                   <span className="min-w-0 flex-1 truncate font-semibold">
-                                    u/{ghost.username}
+                                    {ghostName(ghost)}
                                   </span>
                                   <span style={{ color: 'var(--accent-emerald)' }}>
                                     {ghost.tiltDeg.toFixed(2)}°
@@ -3712,22 +4185,144 @@ function CantileverGame(): React.JSX.Element {
                         </button>
                       </>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowReceipt(false);
-                          setActiveCommunityRig(null);
-                          setPlayMode('daily');
-                        }}
-                        className="tabular-mono flex-1 cursor-pointer rounded border border-current/25 py-2 text-xs font-semibold transition hover:bg-current/10"
-                      >
-                        BACK TO DAILY
-                      </button>
+                      <>
+                        {playMode === 'practice' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowReceipt(false);
+                              setPracticeIndex((i) => (i + 1) % PRACTICE_RIGS.length);
+                            }}
+                            className="tabular-mono flex-1 cursor-pointer rounded border border-current/25 py-2 text-xs font-semibold transition hover:bg-current/10"
+                          >
+                            NEXT RIG →
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowReceipt(false);
+                            setActiveCommunityRig(null);
+                            setPlayMode('daily');
+                          }}
+                          className="tabular-mono flex-1 cursor-pointer rounded border border-current/25 py-2 text-xs font-semibold transition hover:bg-current/10"
+                        >
+                          BACK TO DAILY
+                        </button>
+                      </>
                     )}
                   </div>
+
+                  {(playMode === 'daily' || playMode === 'practice') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowReceipt(false);
+                        setLabOpen(true);
+                      }}
+                      className="tabular-mono mt-2 w-full cursor-pointer rounded border py-1.5 text-[10.5px] font-bold tracking-[0.12em] transition hover:opacity-90"
+                      style={{ borderColor: 'var(--accent-brass)', color: 'var(--accent-brass)' }}
+                    >
+                      LAB / RIGS · PRACTICE ALL RIGS
+                    </button>
+                  )}
                 </>
               )}
             </div>
+          </div>
+        )}
+
+        {/* LAB / RIGS: five curated showcase rigs, unranked */}
+        {labOpen && (
+          <div
+            className="absolute inset-0 z-30 flex justify-end bg-black/45 backdrop-blur-xs"
+            onPointerDown={(e) => {
+              if (e.target === e.currentTarget) setLabOpen(false);
+            }}
+          >
+            <aside
+              aria-label="LAB / RIGS practice drawer"
+              className="flex h-full w-full max-w-xs flex-col border-l-2 p-3 shadow-2xl"
+              style={{
+                backgroundColor: 'var(--paper-bg)',
+                color: 'var(--ink-primary)',
+                borderColor: 'var(--accent-brass)',
+              }}
+            >
+              <div className="flex items-center justify-between border-b border-current/15 pb-2">
+                <div>
+                  <div className="tabular-mono text-xs font-bold tracking-[0.18em]">LAB / RIGS</div>
+                  <div className="tabular-mono text-[9.5px] opacity-65">
+                    PRACTICE ALL RIGS · NEVER AFFECTS TODAY&apos;S LEADERBOARD
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLabOpen(false)}
+                  className="tabular-mono cursor-pointer rounded border border-current/20 px-2 py-0.5 text-[11px] hover:bg-current/10"
+                >
+                  CLOSE
+                </button>
+              </div>
+
+              <ol className="mt-2.5 flex-1 space-y-2 overflow-y-auto pr-0.5">
+                {PRACTICE_RIGS.map((rig, idx) => {
+                  const active = playMode === 'practice' && practiceIndex === idx;
+                  return (
+                    <li
+                      key={rig.id}
+                      className="rounded border p-2"
+                      style={{
+                        borderColor: active ? 'var(--accent-emerald)' : 'var(--accent-brass)',
+                        backgroundColor: 'var(--paper-surface)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="tabular-mono text-[11px] font-bold">
+                          {idx + 1}. {rig.title.toUpperCase()}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowReceipt(false);
+                            setLabOpen(false);
+                            if (playMode === 'practice' && practiceIndex === idx) {
+                              handleReset();
+                            } else {
+                              setPracticeIndex(idx);
+                              setPlayMode('practice');
+                            }
+                            void telemetry
+                              .interaction({ action: 'practice_rig', actionDetails: rig.id })
+                              .catch(() => {});
+                          }}
+                          className="tabular-mono cursor-pointer rounded px-2.5 py-1 text-[10px] font-bold text-white transition hover:opacity-90"
+                          style={{ backgroundColor: 'var(--accent-emerald)' }}
+                        >
+                          {active ? 'RESTART' : 'PLAY →'}
+                        </button>
+                      </div>
+                      <p className="mt-1 text-[10.5px] leading-snug opacity-75">{rig.blurb}</p>
+                    </li>
+                  );
+                })}
+              </ol>
+
+              {playMode !== 'daily' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLabOpen(false);
+                    setActiveCommunityRig(null);
+                    setPlayMode('daily');
+                  }}
+                  className="tabular-mono mt-2 w-full cursor-pointer rounded border py-2 text-[11px] font-bold transition hover:bg-current/10"
+                  style={{ borderColor: 'var(--accent-brass)', color: 'var(--accent-brass)' }}
+                >
+                  ← BACK TO TODAY&apos;S RIG
+                </button>
+              )}
+            </aside>
           </div>
         )}
 
@@ -3988,9 +4583,64 @@ function CantileverGame(): React.JSX.Element {
         className="border-t border-current/15 px-3 py-2.5"
         style={{ backgroundColor: 'var(--paper-surface)' }}
       >
+        {kitBadge && (
+          <div
+            className="tabular-mono mb-1.5 text-center text-[9.5px] font-bold tracking-[0.1em] sm:text-[10px]"
+            style={{ color: 'var(--accent-terracotta)' }}
+          >
+            TODAY&apos;S KIT · {kitBadge}
+            {puzzle.kit && puzzle.kit !== 'standard' ? ` · ${KITS[puzzle.kit].rule.toUpperCase()}` : ''}
+          </div>
+        )}
         <div className="mx-auto flex max-w-3xl items-center justify-center gap-2 sm:gap-3">
-          {puzzle.inventory.map((item) => {
-            const spec = MATERIALS[item.material];
+          {MATERIAL_ORDER.map((material) => {
+            const item = puzzle.inventory.find((i) => i.material === material);
+            const spec = MATERIALS[material];
+            if (!item) {
+              const kitName = puzzle.kit ? KITS[puzzle.kit].name : 'TODAY\'S KIT';
+              return (
+                <div
+                  key={material}
+                  role="img"
+                  aria-label={`${spec.name} locked by ${kitName}`}
+                  title={`${spec.shortLabel} locked · ${kitName}`}
+                  className="relative flex flex-1 cursor-not-allowed flex-col items-center rounded border border-dashed border-current/20 px-2 py-1.5 opacity-45"
+                  style={{ backgroundColor: 'transparent' }}
+                >
+                  <span
+                    className="absolute -top-1.5 -right-1 flex h-4 w-4 items-center justify-center rounded-full border"
+                    style={{
+                      backgroundColor: 'var(--paper-surface)',
+                      borderColor: 'var(--accent-terracotta)',
+                    }}
+                  >
+                    <svg width={10} height={10} viewBox="0 0 12 12" aria-hidden="true">
+                      <rect x={2} y={5.2} width={8} height={6} rx={1.2} fill="var(--accent-terracotta)" />
+                      <path
+                        d="M3.8,5.4 V3.8 a2.2,2.2 0 0 1 4.4,0 V5.4"
+                        fill="none"
+                        stroke="var(--accent-terracotta)"
+                        strokeWidth={1.4}
+                      />
+                    </svg>
+                  </span>
+                  <div
+                    className="mb-1 h-3 rounded-xs border border-dashed"
+                    style={{
+                      width: `${Math.min(64, Math.round(spec.width * 34))}px`,
+                      borderColor: 'currentColor',
+                      filter: 'grayscale(1)',
+                    }}
+                  />
+                  <div className="tabular-mono text-[11px] font-bold line-through decoration-1">
+                    {spec.shortLabel}
+                  </div>
+                  <div className="tabular-mono hidden text-[9px] font-bold sm:block" style={{ color: 'var(--accent-terracotta)' }}>
+                    LOCKED
+                  </div>
+                </div>
+              );
+            }
             const isPlaced = placedIds.has(item.id);
             const dockDisabled = isPlaced || physics.isSolved || showNewtonIntro || replayActive;
             return (

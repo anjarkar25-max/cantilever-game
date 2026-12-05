@@ -217,6 +217,136 @@ class SoundEngine {
     });
   }
 
+  private noiseBuffer(ctx: AudioContext, seconds: number): AudioBuffer {
+    const length = Math.max(1, Math.floor(ctx.sampleRate * seconds));
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    // Deterministic LCG noise keeps every clatter identical for a given material.
+    let seed = 0x2f6e2b1;
+    for (let i = 0; i < length; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      data[i] = (seed / 4294967296) * 2 - 1;
+    }
+    return buffer;
+  }
+
+  private noiseHit(
+    ctx: AudioContext,
+    start: number,
+    opts: { freq: number; q: number; vol: number; decay: number; type?: BiquadFilterType }
+  ): void {
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer(ctx, opts.decay + 0.02);
+    const filter = ctx.createBiquadFilter();
+    filter.type = opts.type ?? 'bandpass';
+    filter.frequency.setValueAtTime(opts.freq, start);
+    filter.Q.setValueAtTime(opts.q, start);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(opts.vol, start);
+    gain.gain.exponentialRampToValueAtTime(0.001, start + opts.decay);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(start);
+    src.stop(start + opts.decay + 0.02);
+  }
+
+  /** Crisp brass vernier detent: two stiff partials plus a tiny noise tick. */
+  public playVernierClick(fine = true): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const base = fine ? 3100 : 2300;
+    [1, 1.51].forEach((ratio, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(base * ratio, now);
+      gain.gain.setValueAtTime(idx === 0 ? 0.03 : 0.014, now);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.022);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.026);
+    });
+    this.noiseHit(ctx, now, { freq: 5200, q: 1.2, vol: 0.05, decay: 0.012, type: 'highpass' });
+  }
+
+  /** Sharp timber crack: broadband snap followed by a splintering tail. */
+  public playTimberCrack(severe = true): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    this.noiseHit(ctx, now, { freq: 1800, q: 0.8, vol: severe ? 0.32 : 0.12, decay: 0.05 });
+    this.noiseHit(ctx, now + 0.012, { freq: 900, q: 1.4, vol: severe ? 0.22 : 0.08, decay: 0.09 });
+    if (!severe) return;
+    this.noiseHit(ctx, now + 0.07, { freq: 2600, q: 2.2, vol: 0.12, decay: 0.04 });
+    this.noiseHit(ctx, now + 0.13, { freq: 1400, q: 1.8, vol: 0.09, decay: 0.06 });
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(210, now);
+    osc.frequency.exponentialRampToValueAtTime(70, now + 0.12);
+    gain.gain.setValueAtTime(0.07, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.14);
+  }
+
+  /**
+   * Heavy procedural clatter for a falling block: wood knocks (cedar, rubber thump) or
+   * ringing metal (brass, iron, lead) with a bouncing hit cadence.
+   */
+  public playClatter(material: MaterialType): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const metal = material === 'brass' || material === 'iron' || material === 'lead';
+    const weight = material === 'lead' ? 1 : material === 'iron' ? 0.85 : material === 'brass' ? 0.7 : 0.5;
+    const hits = [0, 0.11, 0.22, 0.31, 0.38];
+
+    hits.forEach((offset, idx) => {
+      const start = now + offset;
+      const fall = 1 - idx * 0.17;
+      if (metal) {
+        const ring = material === 'brass' ? 1180 : material === 'iron' ? 760 : 520;
+        [1, 2.76, 5.4].forEach((ratio, p) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(ring * ratio * (1 - idx * 0.03), start);
+          gain.gain.setValueAtTime((0.1 / (p + 1)) * fall * (0.6 + weight * 0.5), start);
+          gain.gain.exponentialRampToValueAtTime(0.0008, start + 0.16 + p * 0.05);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(start);
+          osc.stop(start + 0.3);
+        });
+        this.noiseHit(ctx, start, { freq: 2400, q: 0.9, vol: 0.16 * fall * weight, decay: 0.04 });
+      } else {
+        this.noiseHit(ctx, start, {
+          freq: material === 'rubber' ? 240 : 760 - idx * 90,
+          q: 1.6,
+          vol: 0.26 * fall * (0.6 + weight * 0.5),
+          decay: 0.07,
+        });
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(190 * fall + 60, start);
+        osc.frequency.exponentialRampToValueAtTime(70, start + 0.07);
+        gain.gain.setValueAtTime(0.1 * fall, start);
+        gain.gain.exponentialRampToValueAtTime(0.001, start + 0.08);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 0.09);
+      }
+    });
+  }
+
   public playHoldPulse(stepIndex: number, isGold = false): void {
     const ctx = this.ensureContext();
     if (!ctx) return;

@@ -2,6 +2,7 @@ import {
   BALANCE_TOLERANCE_DEG,
   type DailyPuzzle,
   GOLD_TOLERANCE_DEG,
+  type ParTier,
   type PlacedBlock,
   SILVER_TOLERANCE_DEG,
 } from './physics';
@@ -15,6 +16,10 @@ export interface GhostBlueprint {
   elapsedSec: number;
   score: number;
   isSeeded?: boolean;
+  /** Permanent Master Architect benchmark (always available, even for the first player). */
+  isPar?: boolean;
+  parTier?: ParTier;
+  parLabel?: string;
 }
 
 export interface PlayerStreak {
@@ -58,18 +63,19 @@ export function getPunchTier(tiltDeg: number): PunchTier {
 
 /** Player-facing mechanic name for a puzzle (used by the splash and next-rig teaser). */
 export function getMechanicLabel(puzzle: DailyPuzzle): string {
-  switch (puzzle.modifierLabel) {
-    case 'NO-BUILD SPAN':
-      return 'EXCLUSION ZONE';
-    case 'CROSSWIND + NO-BUILD':
-      return 'CROSSWIND + EXCLUSION ZONE';
-    case 'BALLAST + NO-BUILD':
-      return 'ROLLING BALLAST + EXCLUSION ZONE';
-    case undefined:
-      return Math.abs(puzzle.pivotX) >= 0.2 ? 'ASYMMETRIC FULCRUM' : 'CONCRETE PIER';
-    default:
-      return puzzle.modifierLabel;
-  }
+  const hasWind = Boolean(puzzle.wind);
+  const hasBallast = Boolean(puzzle.ballast);
+  const hasNoBuild = Boolean(puzzle.noBuildZones?.length);
+  const parts: string[] = [];
+  if (hasWind) parts.push('CROSSWIND');
+  if (hasBallast) parts.push('ROLLING BALLAST');
+  if (hasNoBuild) parts.push('EXCLUSION ZONE');
+  if (puzzle.fragileZone) parts.push('FRAGILE SPAN');
+  if (puzzle.kit === 'iron-cedar') parts.push('IRON & CEDAR KIT');
+  if (puzzle.kit === 'heavy-foundry') parts.push('HEAVY FOUNDRY KIT');
+  if (parts.length > 0) return parts.join(' + ');
+  if (puzzle.modifierLabel?.includes('COMMUNITY PICK')) return puzzle.modifierLabel;
+  return Math.abs(puzzle.pivotX) >= 0.2 ? 'ASYMMETRIC FULCRUM' : 'CONCRETE PIER';
 }
 
 export interface PunchCardSlot {
@@ -152,7 +158,7 @@ export interface ShareCommentRequest {
   percentile: number;
   streak: number;
   medal?: string;
-  duelVictory?: { username: string; delta: number };
+  duelVictory?: { username: string; delta: number; isPar?: boolean };
 }
 
 export interface ShareCommentResponse {

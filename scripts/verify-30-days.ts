@@ -8,7 +8,11 @@
  *   1. generates the puzzle and checks every numeric field is finite,
  *   2. checks the geometry is valid (beam bounds, reachable target, legal reference placements),
  *   3. replays the shipped reference solution through the real 60Hz physics,
- *   4. independently searches for a solution (deterministic placement search) and replays it.
+ *   4. independently searches for a solution (deterministic placement search) and replays it,
+ *   5. respects the day's Curated Material Kit (locked materials are never used) and the
+ *      Fragile Span maxMass (no block may snap off),
+ *   6. checks the three Master Architect Par Ghosts exist, stay inside the kit and are solvable.
+ * It then replays the five LAB / RIGS practice showcase rigs the same way.
  * A day passes when a replay reaches `isSolved` (target reached, within ±1.5°, held 2.5s),
  * the angle stays inside tolerance, and no block ever slips off or drifts.
  *
@@ -21,10 +25,16 @@ import {
   type DailyPuzzle,
   FIXED_DT,
   generateDailyPuzzle,
+  generatePracticeRig,
+  getFragileOverload,
   getUtcDateKey,
   HOLD_REQUIRED_SECONDS,
   MATERIALS,
   type MaterialType,
+  PAR_BENCHMARKS,
+  buildParGhosts,
+  isMaterialInKit,
+  PRACTICE_RIGS,
   type PlacedBlock,
   resolveBlockPlacement,
   stepBlockSlip,
@@ -90,17 +100,27 @@ function checkGeometry(puzzle: DailyPuzzle): string | null {
     if (load.mass <= 0 || Math.abs(load.x) + load.width / 2 > half) return `bad fixed load ${load.id}`;
   }
   if (puzzle.ballast && puzzle.ballast.railStartX >= puzzle.ballast.railEndX) return 'bad ballast rail';
+  if (puzzle.fragileZone && puzzle.fragileZone.maxMass <= 0) return 'bad fragile maxMass';
   const rebuilt: PlacedBlock[] = [];
   for (const ref of puzzle.referenceSolution) {
+    if (!isMaterialInKit(puzzle, ref.material)) return `reference uses locked ${ref.material}`;
     const placed = resolveBlockPlacement(puzzle, rebuilt, ref.blockId, ref.material, ref.x);
     if (!placed) return `reference block ${ref.blockId} not placeable`;
     rebuilt.push(placed);
   }
+  if (getFragileOverload(puzzle, rebuilt).length > 0) return 'reference overloads fragile span';
   return null;
 }
 
 /** Real 60Hz replay: physics + gravity-slip stepping exactly as the client loop runs them. */
 function simulate(puzzle: DailyPuzzle, blocks: PlacedBlock[]): SimResult {
+  const locked = blocks.find((b) => !isMaterialInKit(puzzle, b.material));
+  if (locked) {
+    return { solved: false, reason: `locked material ${locked.material}`, finalTiltDeg: NaN, solveTimeSec: 0, maxAbsTiltDeg: NaN };
+  }
+  if (getFragileOverload(puzzle, blocks).length > 0) {
+    return { solved: false, reason: 'fragile span snapped', finalTiltDeg: NaN, solveTimeSec: 0, maxAbsTiltDeg: NaN };
+  }
   let placed = blocks.map((b) => ({ ...b }));
   const original = blocks.map((b) => ({ ...b }));
   let state = createInitialPhysicsState(puzzle);
@@ -184,17 +204,18 @@ const BLOCK_IDS: Record<MaterialType, string> = {
   lead: 'blk-5',
 };
 
-/** Candidate cedar placements that reach the target line, innermost legal first. */
-function cedarReachCandidates(puzzle: DailyPuzzle): PlacedBlock[] {
-  const spec = MATERIALS.cedar;
+const REACH_ORDER: MaterialType[] = ['cedar', 'brass', 'lead', 'iron'];
+
+/** Candidate reach-block placements that touch the target line, innermost legal first. */
+function reachCandidates(puzzle: DailyPuzzle, material: MaterialType): PlacedBlock[] {
+  const spec = MATERIALS[material];
   const sign = puzzle.targetSide === 'right' ? 1 : -1;
   const out: PlacedBlock[] = [];
   for (let k = 0; k < 16 && out.length < 5; k++) {
-    // Innermost reaching position first, then progressively further out (clears fixed piers).
     const rawX = puzzle.targetX - sign * (spec.width / 2) + sign * 0.02 + sign * k * spec.snapStep;
-    const placed = resolveBlockPlacement(puzzle, [], BLOCK_IDS.cedar, 'cedar', rawX);
-    if (placed && checkTargetReached(puzzle, [placed])) {
-      if (!out.some((o) => o.x === placed.x)) out.push(placed);
+    const placed = resolveBlockPlacement(puzzle, [], BLOCK_IDS[material], material, rawX);
+    if (placed && checkTargetReached(puzzle, [placed]) && !out.some((o) => o.x === placed.x)) {
+      out.push(placed);
     }
   }
   return out;
@@ -207,115 +228,191 @@ function gridPositions(material: MaterialType, coarse: boolean): number[] {
   return xs;
 }
 
-const SUBSETS: MaterialType[][] = [
-  ['brass'],
-  ['lead'],
-  ['brass', 'rubber'],
-  ['lead', 'rubber'],
-  ['brass', 'lead'],
-  ['brass', 'lead', 'rubber'],
-  ['brass', 'iron', 'rubber'],
-  ['lead', 'iron', 'rubber'],
-];
+function subsetsOf(materials: MaterialType[]): MaterialType[][] {
+  const out: MaterialType[][] = [];
+  const walk = (start: number, acc: MaterialType[]): void => {
+    if (acc.length > 0) out.push([...acc]);
+    if (acc.length === 3) return;
+    for (let i = start; i < materials.length; i++) walk(i + 1, [...acc, materials[i] as MaterialType]);
+  };
+  walk(0, []);
+  return out.sort((a, b) => a.length - b.length);
+}
 
-/** Deterministic counterweight search, independent of the shipped reference solution. */
+/**
+ * Deterministic counterweight search, independent of the shipped reference solution.
+ * Only materials in the day's kit are used; fragile-span overloads are pruned.
+ */
 function searchSolution(puzzle: DailyPuzzle): { blocks: PlacedBlock[]; result: SimResult } | null {
-  const cedars = cedarReachCandidates(puzzle);
+  const kit = puzzle.inventory.map((i) => i.material);
   let bestFail: SimResult | null = null;
-  for (const subset of SUBSETS) {
-    const grids = subset.map((m) => gridPositions(m, subset.length >= 3));
-    const scored: Array<{ blocks: PlacedBlock[]; cost: number }> = [];
+  for (const reachMaterial of REACH_ORDER.filter((m) => kit.includes(m))) {
+    const reach = reachCandidates(puzzle, reachMaterial);
+    if (reach.length === 0) continue;
+    const counters = kit.filter((m) => m !== reachMaterial);
+    for (const subset of subsetsOf(counters)) {
+      const grids = subset.map((m) => gridPositions(m, subset.length >= 3));
+      const scored: Array<{ blocks: PlacedBlock[]; cost: number }> = [];
 
-    for (const cedar of cedars) {
-      const recurse = (idx: number, acc: PlacedBlock[]): void => {
-        if (idx === subset.length) {
-          const cost = Math.abs(staticMoment(puzzle, acc));
-          if (cost <= 0.25) scored.push({ blocks: acc, cost });
-          return;
-        }
-        const material = subset[idx] as MaterialType;
-        for (const x of grids[idx] ?? []) {
-          const placed = resolveBlockPlacement(puzzle, acc, BLOCK_IDS[material], material, x);
-          if (!placed || placed.tier !== 0) continue;
-          recurse(idx + 1, [...acc, placed]);
-        }
-      };
-      recurse(0, [cedar]);
-    }
+      for (const anchor of reach) {
+        const recurse = (idx: number, acc: PlacedBlock[]): void => {
+          if (idx === subset.length) {
+            const cost = Math.abs(staticMoment(puzzle, acc));
+            if (cost <= 0.25) scored.push({ blocks: acc, cost });
+            return;
+          }
+          const material = subset[idx] as MaterialType;
+          let xs = grids[idx] ?? [];
+          if (idx === subset.length - 1) {
+            // Last block: solve the zero-moment position analytically, then probe its neighbours.
+            const mass = MATERIALS[material].mass;
+            const ideal = puzzle.pivotX - staticMoment(puzzle, acc) / mass;
+            const snap = MATERIALS[material].snapStep;
+            xs = [-3, -2, -1, 0, 1, 2, 3].map((k) => Number((ideal + k * snap).toFixed(3)));
+          }
+          for (const x of xs) {
+            const placed = resolveBlockPlacement(puzzle, acc, BLOCK_IDS[material], material, x);
+            if (!placed || placed.tier !== 0) continue;
+            const next = [...acc, placed];
+            if (getFragileOverload(puzzle, next).length > 0) continue;
+            recurse(idx + 1, next);
+          }
+        };
+        recurse(0, [anchor]);
+      }
 
-    scored.sort((a, b) => a.cost - b.cost);
-    for (const cand of scored.slice(0, 40)) {
-      const result = simulate(puzzle, cand.blocks);
-      if (result.solved) return { blocks: cand.blocks, result };
-      bestFail = result;
+      scored.sort((a, b) => a.cost - b.cost);
+      for (const cand of scored.slice(0, 40)) {
+        const result = simulate(puzzle, cand.blocks);
+        if (result.solved) return { blocks: cand.blocks, result };
+        bestFail = result;
+      }
     }
   }
   return bestFail ? { blocks: [], result: bestFail } : null;
+}
+
+/** The three Master Architect Par Ghosts must exist, obey the kit, and be solvable at 60Hz. */
+function checkParGhosts(puzzle: DailyPuzzle): { ok: boolean; cell: string } {
+  const ghosts = buildParGhosts(puzzle);
+  if (ghosts.length !== PAR_BENCHMARKS.length) return { ok: false, cell: 'FAIL (missing par ghosts)' };
+  const tilts: string[] = [];
+  for (const g of ghosts) {
+    const sim = simulate(puzzle, g.blocks);
+    if (!sim.solved) return { ok: false, cell: `FAIL (${g.username}: ${sim.reason})` };
+    tilts.push(g.tiltDeg.toFixed(2));
+  }
+  return { ok: true, cell: tilts.join('/') };
 }
 
 function modifierOf(puzzle: DailyPuzzle): string {
   return puzzle.modifierLabel ?? 'CLASSIC';
 }
 
+function kitOf(puzzle: DailyPuzzle): string {
+  const kit = puzzle.inventory.map((i) => MATERIALS[i.material].shortLabel).join('+');
+  const fragile = puzzle.fragileZone ? ` | FRAGILE<=${puzzle.fragileZone.maxMass}kg` : '';
+  return kit + fragile;
+}
+
 function pad(value: string | number, width: number): string {
   return String(value).padEnd(width, ' ');
 }
 
+type RowResult = { row: string; ok: boolean; failure: string | null };
+
+function verifyPuzzle(label: string, date: string, puzzle: DailyPuzzle): RowResult {
+  const geometryError = checkGeometry(puzzle);
+  let refCell = 'n/a';
+  let searchCell = 'n/a';
+  let parCell = 'n/a';
+  let ok = false;
+  let note = geometryError ?? '';
+
+  if (!geometryError) {
+    const ref = simulate(puzzle, puzzle.referenceSolution);
+    refCell = ref.solved
+      ? `${ref.finalTiltDeg.toFixed(2)}deg @${ref.solveTimeSec.toFixed(1)}s`
+      : `FAIL (${ref.reason})`;
+
+    const found = searchSolution(puzzle);
+    if (found && found.result.solved) {
+      searchCell = `${found.blocks.length}blk ${found.result.finalTiltDeg.toFixed(2)}deg @${found.result.solveTimeSec.toFixed(1)}s`;
+    } else {
+      searchCell = `FAIL (${found?.result.reason ?? 'no candidates'})`;
+    }
+
+    const par = checkParGhosts(puzzle);
+    parCell = par.cell;
+    ok = ref.solved && Boolean(found?.result.solved) && par.ok;
+    if (!ok) {
+      note = [
+        ref.solved ? '' : `ref: ${ref.reason}`,
+        found?.result.solved ? '' : `search: ${found?.result.reason ?? 'no candidates'}`,
+        par.ok ? '' : `par: ${par.cell}`,
+      ]
+        .filter(Boolean)
+        .join('; ');
+    }
+  }
+
+  const row =
+    pad(label, 6) +
+    pad(date, 24) +
+    pad(modifierOf(puzzle), 46) +
+    pad(kitOf(puzzle), 30) +
+    pad(geometryError ? 'BAD' : 'ok', 5) +
+    pad(refCell, 20) +
+    pad(searchCell, 24) +
+    pad(parCell, 18) +
+    (ok ? 'PASS' : 'FAIL');
+  return { row, ok, failure: ok ? null : `${label} ${date}: ${note}` };
+}
+
 function main(): void {
   const { start, days } = parseArgs();
-  const rows: string[] = [];
   const failures: string[] = [];
   let passCount = 0;
+  let practicePass = 0;
 
   console.log(`CANTILEVER solvability stress test - ${days} days from ${start} (UTC)`);
-  console.log(`Physics: 60Hz stepPhysics + stepBlockSlip | tolerance +/-${BALANCE_TOLERANCE_DEG} deg | hold ${HOLD_REQUIRED_SECONDS}s\n`);
+  console.log(
+    `Physics: 60Hz stepPhysics + stepBlockSlip | kit + fragile span enforced | tolerance +/-${BALANCE_TOLERANCE_DEG} deg | hold ${HOLD_REQUIRED_SECONDS}s\n`
+  );
   const header =
-    pad('DAY', 5) + pad('DATE', 12) + pad('MODIFIER', 24) + pad('GEOM', 6) + pad('REF', 22) + pad('SEARCH', 26) + 'RESULT';
+    pad('DAY', 6) +
+    pad('DATE', 24) +
+    pad('MODIFIER', 46) +
+    pad('KIT', 30) +
+    pad('GEOM', 5) +
+    pad('REF', 20) +
+    pad('SEARCH', 24) +
+    pad('PAR (B/S/G)', 18) +
+    'RESULT';
   console.log(header);
   console.log('-'.repeat(header.length + 6));
 
   for (let i = 0; i < days; i++) {
     const dateKey = shiftKey(start, i);
     const puzzle = generateDailyPuzzle(dateKey);
-    const geometryError = checkGeometry(puzzle);
+    const res = verifyPuzzle(`#${puzzle.dayNumber}`, dateKey, puzzle);
+    console.log(res.row);
+    if (res.ok) passCount += 1;
+    else if (res.failure) failures.push(res.failure);
+  }
 
-    let refCell = 'n/a';
-    let searchCell = 'n/a';
-    let ok = false;
-    let note = geometryError ?? '';
-
-    if (!geometryError) {
-      const ref = simulate(puzzle, puzzle.referenceSolution);
-      refCell = ref.solved
-        ? `${ref.finalTiltDeg.toFixed(2)}deg @${ref.solveTimeSec.toFixed(1)}s`
-        : `FAIL (${ref.reason})`;
-
-      const found = searchSolution(puzzle);
-      if (found && found.result.solved) {
-        searchCell = `${found.blocks.length}blk ${found.result.finalTiltDeg.toFixed(2)}deg @${found.result.solveTimeSec.toFixed(1)}s`;
-      } else {
-        searchCell = `FAIL (${found?.result.reason ?? 'no candidates'})`;
-      }
-      ok = ref.solved || Boolean(found?.result.solved);
-      if (!ok) note = `ref: ${ref.reason}; search: ${found?.result.reason ?? 'no candidates'}`;
-    }
-
-    if (ok) passCount += 1;
-    else failures.push(`${dateKey} (#${puzzle.dayNumber}): ${note}`);
-
-    rows.push(
-      pad(`#${puzzle.dayNumber}`, 5) +
-        pad(dateKey, 12) +
-        pad(modifierOf(puzzle), 24) +
-        pad(geometryError ? 'BAD' : 'ok', 6) +
-        pad(refCell, 22) +
-        pad(searchCell, 26) +
-        (ok ? 'PASS' : 'FAIL')
-    );
-    console.log(rows[rows.length - 1]);
+  console.log('\nLAB / RIGS practice showcase');
+  console.log('-'.repeat(header.length + 6));
+  for (let i = 0; i < PRACTICE_RIGS.length; i++) {
+    const puzzle = generatePracticeRig(i);
+    const res = verifyPuzzle(`P${i + 1}`, puzzle.title, puzzle);
+    console.log(res.row);
+    if (res.ok) practicePass += 1;
+    else if (res.failure) failures.push(res.failure);
   }
 
   console.log(`\nRESULT: ${passCount}/${days} days pass`);
+  console.log(`PRACTICE: ${practicePass}/${PRACTICE_RIGS.length} showcase rigs pass`);
   if (failures.length > 0) {
     console.log('FAILURES:');
     for (const f of failures) console.log(`  - ${f}`);

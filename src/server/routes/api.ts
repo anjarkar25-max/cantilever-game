@@ -7,9 +7,11 @@ import {
   type DailyPuzzle,
   FIXED_DT,
   generateDailyPuzzle,
+  getFragileOverload,
   getMaxOverhang,
   getUtcDateKey,
   GOLD_TOLERANCE_DEG,
+  isMaterialInKit,
   MATERIALS,
   type PlacedBlock,
   resolveBlockPlacement,
@@ -57,7 +59,7 @@ type ErrorResponse = {
 
 export const api = new Hono();
 
-const SEED_VERSION = 'v3-bell-curve';
+const SEED_VERSION = 'v4-kits';
 
 const SEED_ARCHITECTS = [
   'Arch_Mies',
@@ -213,6 +215,7 @@ function buildSeededGhosts(puzzle: DailyPuzzle): GhostBlueprint[] {
       );
       if (!moved) continue;
       const candidate = baseBlocks.map((b, i) => (i === tuneIdx ? moved : b));
+      if (getFragileOverload(puzzle, candidate).length > 0) continue;
       const tilt = simulateCalmSettledTilt(puzzle, candidate);
       if (tilt < bestLeaderTilt) {
         bestLeaderTilt = tilt;
@@ -270,7 +273,7 @@ function buildSeededGhosts(puzzle: DailyPuzzle): GhostBlueprint[] {
         if (extra) candidate.push(extra);
       }
 
-      if (validAll) {
+      if (validAll && getFragileOverload(puzzle, candidate).length === 0) {
         const simTilt = simulateCalmSettledTilt(puzzle, candidate);
         if (simTilt <= BALANCE_TOLERANCE_DEG - 0.05) {
           chosenBlocks = candidate;
@@ -567,6 +570,19 @@ api.post('/submit', async (c) => {
       );
     }
 
+    if (blocks.some((b) => !MATERIALS[b.material] || !isMaterialInKit(puzzle, b.material))) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: "Solution uses a material locked by today's kit." },
+        400
+      );
+    }
+    if (getFragileOverload(puzzle, blocks).length > 0) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'Solution overloads the Fragile Span.' },
+        400
+      );
+    }
+
     const staticMoment = Math.abs(computeStaticNetMoment(puzzle, blocks));
     const clampedTilt = Math.min(
       BALANCE_TOLERANCE_DEG,
@@ -729,7 +745,7 @@ api.post('/share-comment', async (c) => {
       /^[A-Za-z0-9_-]{1,32}$/.test(duel.username) &&
       Number.isFinite(duel.delta) &&
       duel.delta > 0
-        ? `⚔️ Beat u/${duel.username} by ${Math.min(duel.delta, 99).toFixed(2)}°`
+        ? `⚔️ Beat ${duel.isPar ? duel.username + ' (PAR)' : 'u/' + duel.username} by ${Math.min(duel.delta, 99).toFixed(2)}°`
         : null;
 
     const commentText = [

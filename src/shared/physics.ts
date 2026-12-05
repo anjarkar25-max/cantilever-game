@@ -163,6 +163,39 @@ export interface PlacedBlock {
   tier: 0 | 1;
 }
 
+export type KitId = 'standard' | 'iron-cedar' | 'heavy-foundry';
+
+export type KitSpec = {
+  id: KitId;
+  name: string;
+  materials: MaterialType[];
+  /** Short rule text shown in the dock and Newton's briefing. */
+  rule: string;
+};
+
+export const KITS: Record<KitId, KitSpec> = {
+  standard: {
+    id: 'standard',
+    name: 'STANDARD KIT',
+    materials: ['cedar', 'brass', 'iron', 'rubber', 'lead'],
+    rule: 'All five materials unlocked.',
+  },
+  'iron-cedar': {
+    id: 'iron-cedar',
+    name: 'IRON & CEDAR DAY',
+    materials: ['cedar', 'brass', 'iron'],
+    rule: 'No DMP damper, no LED lead. Stack on Cast Iron to lock the truss.',
+  },
+  'heavy-foundry': {
+    id: 'heavy-foundry',
+    name: 'HEAVY FOUNDRY DAY',
+    materials: ['brass', 'iron', 'lead'],
+    rule: 'Only BRS, IRN and LED. No cedar: counterweight leverage does the work.',
+  },
+};
+
+export type FragileZone = { start: number; end: number; maxMass: number };
+
 export interface DailyPuzzle {
   dateKey: string;
   dayNumber: number;
@@ -179,6 +212,8 @@ export interface DailyPuzzle {
   noBuildZones?: NoBuildZone[];
   wind?: WindConfig;
   ballast?: BallastConfig;
+  kit?: KitId;
+  fragileZone?: FragileZone;
   modifierLabel?: string;
 }
 
@@ -302,14 +337,105 @@ function rangesOverlap(aCenter: number, aWidth: number, bCenter: number, bWidth:
   return Math.abs(aCenter - bCenter) < (aWidth + bWidth) / 2 - pad;
 }
 
+export type RigRecipe = {
+  kit: KitId;
+  noBuild: boolean;
+  wind: boolean;
+  ballast: boolean;
+  fragile: boolean;
+};
+
+/**
+ * Deterministic rotation of modifiers and curated material kits.
+ * Modifier cycle (unchanged since v0.0.21): d%4 = 1 classic, 2 crosswind + no-build,
+ * 3 rolling ballast, 0 ballast + no-build. Kits and the Fragile Span rotate on a slower
+ * per-lane cycle so the same "DMP + CDR" heuristic does not work every day.
+ * Crosswind days always keep the full kit (a damper is the only way to hold them).
+ * Days #01-#04 are the standard-kit intro days.
+ */
+export function getDailyRecipe(dayNumber: number): RigRecipe {
+  const lane = dayNumber % 4;
+  const base = {
+    noBuild: lane === 0 || lane === 2,
+    wind: lane === 2,
+    ballast: lane === 3 || lane === 0,
+  };
+  const standard: RigRecipe = { ...base, kit: 'standard', fragile: false };
+
+  if (lane === 1) {
+    const k = Math.floor((dayNumber - 1) / 4) % 4;
+    if (k === 1) return { ...standard, kit: 'iron-cedar' };
+    if (k === 2) return { ...standard, kit: 'heavy-foundry' };
+    if (k === 3) return { ...standard, fragile: true };
+    return standard;
+  }
+  if (lane === 2) {
+    const k = Math.floor((dayNumber - 2) / 4) % 3;
+    return k === 2 ? { ...standard, fragile: true } : standard;
+  }
+  if (lane === 3) {
+    const k = Math.floor((dayNumber - 3) / 4) % 3;
+    if (k === 1) return { ...standard, fragile: true };
+    if (k === 2) return { ...standard, kit: 'iron-cedar' };
+    return standard;
+  }
+  const k = Math.floor(dayNumber / 4 - 1) % 3;
+  if (k === 1) return { ...standard, kit: 'iron-cedar' };
+  if (k === 2) return { ...standard, fragile: true };
+  return standard;
+}
+
+const BLOCK_ID_BY_MATERIAL: Record<MaterialType, string> = {
+  cedar: 'blk-1',
+  brass: 'blk-2',
+  iron: 'blk-3',
+  rubber: 'blk-4',
+  lead: 'blk-5',
+};
+
+const FRAGILE_MAX_MASS = 2.5;
+
+function kitInventory(kit: KitId): PuzzleBlock[] {
+  const allowed = KITS[kit].materials;
+  return (Object.keys(BLOCK_ID_BY_MATERIAL) as MaterialType[])
+    .filter((m) => allowed.includes(m))
+    .map((material) => ({ id: BLOCK_ID_BY_MATERIAL[material], material }));
+}
+
+export function isMaterialInKit(puzzle: DailyPuzzle, material: MaterialType): boolean {
+  return puzzle.inventory.some((item) => item.material === material);
+}
+
+export function getKitBadge(puzzle: DailyPuzzle): string | null {
+  const parts: string[] = [];
+  if (puzzle.kit && puzzle.kit !== 'standard') parts.push(KITS[puzzle.kit].name);
+  if (puzzle.fragileZone) parts.push('FRAGILE SPAN');
+  return parts.length > 0 ? parts.join(' + ') : null;
+}
+
 export function generateDailyPuzzle(dateKey: string): DailyPuzzle {
-  const rng = mulberry32(hashString(`cantilever-v2:${dateKey}`));
   const parts = dateKey.split('-').map((p) => Number(p));
   const year = parts[0] ?? 2026;
   const month = parts[1] ?? 11;
   const day = parts[2] ?? 19;
   const dayUtc = Date.UTC(year, month - 1, day);
   const dayNumber = Math.max(1, Math.floor((dayUtc - LAUNCH_EPOCH_UTC) / 86400000) + 1);
+  const title = RIG_TITLES[(dayNumber - 1) % RIG_TITLES.length] ?? 'Offset Cantilever';
+  return buildRig(dateKey, dateKey, dayNumber, title, getDailyRecipe(dayNumber));
+}
+
+/**
+ * Builds one rig from a recipe. `seedKey` drives the RNG; the number and order of RNG draws is
+ * identical for every kit so crosswind parameters never shift between recipes.
+ */
+export function buildRig(
+  dateKey: string,
+  seedKey: string,
+  dayNumber: number,
+  title: string,
+  recipe: RigRecipe
+): DailyPuzzle {
+  const rng = mulberry32(hashString(`cantilever-v2:${seedKey}`));
 
   const beamHalfLength = 5.0;
   const beamMass = 2.0;
@@ -321,22 +447,76 @@ export function generateDailyPuzzle(dateKey: string): DailyPuzzle {
   const pivotX = roundSnap(targetSign * (-0.35 + rng() * 0.55), 0.1);
   const targetX = roundSnap(targetSign * (3.4 + rng() * 0.5), 0.1);
 
-  const inventoryOrder: MaterialType[] = ['cedar', 'brass', 'iron', 'rubber', 'lead'];
-  const inventory: PuzzleBlock[] = inventoryOrder.map((material, idx) => ({
-    id: `blk-${idx + 1}`,
-    material,
-  }));
+  const inventory = kitInventory(recipe.kit);
 
-  // Calibrated 3-block reference solution guaranteeing 0.00° Gold solvability & blocking 1-block cheese
-  const refCedarX = roundSnap(targetSign * (Math.abs(targetX) - 0.65), 0.1);
-  const refBrassX = roundSnap(-targetSign * (2.6 + rng() * 0.7), 0.1);
-  const refRubberX = roundSnap(-targetSign * (0.9 + rng() * 0.5), 0.1);
+  // Calibrated reference solutions guarantee a ~0.00 deg Gold solve inside the day's kit.
+  const r1 = rng();
+  const r2 = rng();
+  const reachCedarX = roundSnap(targetSign * (Math.abs(targetX) - 0.65), 0.1);
+  let reachX = reachCedarX;
+  let referenceSolution: PlacedBlock[];
 
-  const referenceSolution: PlacedBlock[] = [
-    { blockId: 'blk-1', material: 'cedar', x: refCedarX, tier: 0 },
-    { blockId: 'blk-2', material: 'brass', x: refBrassX, tier: 0 },
-    { blockId: 'blk-4', material: 'rubber', x: refRubberX, tier: 0 },
-  ];
+  if (recipe.kit === 'iron-cedar') {
+    // Magnetic truss: Cast Iron anchor with Machined Brass stacked on its ledge.
+    const ironX = roundSnap(-targetSign * (1.9 + r1 * 0.4), 0.1);
+    const brassX = roundSnap(ironX + (r2 - 0.5) * 0.4, 0.05);
+    referenceSolution = [
+      { blockId: 'blk-1', material: 'cedar', x: reachCedarX, tier: 0 },
+      { blockId: 'blk-3', material: 'iron', x: ironX, tier: 0 },
+      { blockId: 'blk-2', material: 'brass', x: brassX, tier: 1 },
+    ];
+  } else if (recipe.kit === 'heavy-foundry') {
+    // No cedar: a brass block reaches the target and a lead + iron lever balances it.
+    reachX = roundSnap(targetSign * (Math.abs(targetX) - 0.43), 0.05);
+    referenceSolution = [
+      { blockId: 'blk-2', material: 'brass', x: reachX, tier: 0 },
+      {
+        blockId: 'blk-5',
+        material: 'lead',
+        x: roundSnap(-targetSign * (2.7 + r1 * 0.7), 0.1),
+        tier: 0,
+      },
+      {
+        blockId: 'blk-3',
+        material: 'iron',
+        x: roundSnap(-targetSign * (1.0 + r2 * 0.5), 0.1),
+        tier: 0,
+      },
+    ];
+  } else if (recipe.fragile) {
+    // Fragile counter-side: heavy mass must sit inside the safe inner span.
+    referenceSolution = [
+      { blockId: 'blk-1', material: 'cedar', x: reachCedarX, tier: 0 },
+      {
+        blockId: 'blk-2',
+        material: 'brass',
+        x: roundSnap(-targetSign * (2.0 + r1 * 0.35), 0.1),
+        tier: 0,
+      },
+      {
+        blockId: 'blk-4',
+        material: 'rubber',
+        x: roundSnap(-targetSign * (0.6 + r2 * 0.3), 0.1),
+        tier: 0,
+      },
+    ];
+  } else {
+    referenceSolution = [
+      { blockId: 'blk-1', material: 'cedar', x: reachCedarX, tier: 0 },
+      {
+        blockId: 'blk-2',
+        material: 'brass',
+        x: roundSnap(-targetSign * (2.6 + r1 * 0.7), 0.1),
+        tier: 0,
+      },
+      {
+        blockId: 'blk-4',
+        material: 'rubber',
+        x: roundSnap(-targetSign * (0.9 + r2 * 0.5), 0.1),
+        tier: 0,
+      },
+    ];
+  }
 
   // Solve exact fixed concrete pier mass on the target side so the unloaded rig tips hard toward the target
   const beamMoment = beamMass * (0 - pivotX);
@@ -347,12 +527,18 @@ export function generateDailyPuzzle(dateKey: string): DailyPuzzle {
   const deadMomentNeeded = -(beamMoment + refMoment);
 
   const deadWidth = 0.95;
-  const deadX = roundSnap(targetSign * (Math.abs(refCedarX) - 1.55), 0.1);
-  const deadLever = Math.max(0.85, Math.abs(deadX - pivotX));
-  const deadMass = Math.max(
-    1.5,
-    Number((Math.abs(deadMomentNeeded) / deadLever).toFixed(2))
-  );
+  let deadX = roundSnap(targetSign * (Math.abs(reachX) - 1.55), 0.1);
+  let deadLever = Math.max(0.85, Math.abs(deadX - pivotX));
+  if (Math.abs(deadMomentNeeded) / deadLever < 1.5) {
+    // Light counterweight set: slide the pier toward the fulcrum so it still weighs >= 1.5kg.
+    const innerLever = Math.max(0.9, Math.abs(deadMomentNeeded) / 1.5);
+    const innerX = roundSnap(pivotX + targetSign * innerLever, 0.1);
+    if (Math.abs(innerX - pivotX) >= 0.85 && Math.abs(innerX) < Math.abs(deadX)) {
+      deadX = innerX;
+      deadLever = Math.abs(deadX - pivotX);
+    }
+  }
+  const deadMass = Math.max(1.5, Number((Math.abs(deadMomentNeeded) / deadLever).toFixed(2)));
 
   const fixedLoads: FixedLoad[] = [
     {
@@ -365,19 +551,9 @@ export function generateDailyPuzzle(dateKey: string): DailyPuzzle {
     },
   ];
 
-  // Deterministic 4-Day Modifier Rotation (Day #01 & #02 preserved):
-  // Day % 4 === 1 (#01, #05...): Classic Pure Precision
-  // Day % 4 === 2 (#02, #06...): Crosswind + No-Build Span
-  // Day % 4 === 3 (#03, #07...): Rolling Steel Ballast
-  // Day % 4 === 0 (#04, #08...): Rolling Ballast + No-Build Span
-  const modCycle = dayNumber % 4;
-  const hasNoBuild = modCycle === 0 || modCycle === 2;
-  const hasWind = modCycle === 2;
-  const hasBallast = modCycle === 3 || modCycle === 0;
-
   let noBuildZones: NoBuildZone[] | undefined;
-  if (hasNoBuild) {
-    const edgeNear = roundSnap(targetSign * (Math.abs(refCedarX) + 0.22), 0.1);
+  if (recipe.noBuild) {
+    const edgeNear = roundSnap(targetSign * (Math.abs(reachX) + 0.22), 0.1);
     const edgeFar = targetSign * 4.95;
     noBuildZones = [
       {
@@ -390,7 +566,7 @@ export function generateDailyPuzzle(dateKey: string): DailyPuzzle {
   }
 
   let wind: WindConfig | undefined;
-  if (hasWind) {
+  if (recipe.wind) {
     wind = {
       direction: rng() > 0.5 ? 1 : -1,
       peakTorque: Number((13.0 + rng() * 3.5).toFixed(1)),
@@ -399,7 +575,7 @@ export function generateDailyPuzzle(dateKey: string): DailyPuzzle {
   }
 
   let ballast: BallastConfig | undefined;
-  if (hasBallast) {
+  if (recipe.ballast) {
     const railHalf = 1.65;
     const railStartX = roundSnap(Math.max(-4.3, pivotX - railHalf), 0.1);
     const railEndX = roundSnap(Math.min(4.3, pivotX + railHalf), 0.1);
@@ -411,7 +587,17 @@ export function generateDailyPuzzle(dateKey: string): DailyPuzzle {
     };
   }
 
-  const modifierLabel =
+  let fragileZone: FragileZone | undefined;
+  if (recipe.fragile) {
+    const a = -targetSign * 2.5;
+    const b = -targetSign * 4.95;
+    fragileZone = { start: Math.min(a, b), end: Math.max(a, b), maxMass: FRAGILE_MAX_MASS };
+  }
+
+  const hasNoBuild = recipe.noBuild;
+  const hasWind = recipe.wind;
+  const hasBallast = recipe.ballast;
+  const baseLabel =
     hasNoBuild && hasWind
       ? 'CROSSWIND + NO-BUILD'
       : hasBallast && hasNoBuild
@@ -423,8 +609,12 @@ export function generateDailyPuzzle(dateKey: string): DailyPuzzle {
             : hasNoBuild
               ? 'NO-BUILD SPAN'
               : undefined;
-
-  const title = RIG_TITLES[(dayNumber - 1) % RIG_TITLES.length] ?? 'Offset Cantilever';
+  const labelParts = [
+    baseLabel,
+    recipe.kit !== 'standard' ? KITS[recipe.kit].name : undefined,
+    recipe.fragile ? 'FRAGILE SPAN' : undefined,
+  ].filter((p): p is string => Boolean(p));
+  const modifierLabel = labelParts.length > 0 ? labelParts.join(' + ') : undefined;
 
   return {
     dateKey,
@@ -439,11 +629,78 @@ export function generateDailyPuzzle(dateKey: string): DailyPuzzle {
     inventory,
     parBlocks: 3,
     referenceSolution,
+    kit: recipe.kit,
     ...(noBuildZones ? { noBuildZones } : {}),
     ...(wind ? { wind } : {}),
     ...(ballast ? { ballast } : {}),
+    ...(fragileZone ? { fragileZone } : {}),
     ...(modifierLabel ? { modifierLabel } : {}),
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Fragile Span                                                              */
+/* -------------------------------------------------------------------------- */
+
+export function isInFragileZone(puzzle: DailyPuzzle, block: PlacedBlock): boolean {
+  const zone = puzzle.fragileZone;
+  return Boolean(zone && block.x >= zone.start && block.x <= zone.end);
+}
+
+export function getFragileMass(puzzle: DailyPuzzle, placed: PlacedBlock[]): number {
+  let total = 0;
+  for (const b of placed) {
+    if (isInFragileZone(puzzle, b)) total += MATERIALS[b.material].mass;
+  }
+  return Number(total.toFixed(3));
+}
+
+/** Blocks whose centers sit in the zone, heaviest dropped first until the span holds. */
+export function getFragileOverload(puzzle: DailyPuzzle, placed: PlacedBlock[]): string[] {
+  const zone = puzzle.fragileZone;
+  if (!zone) return [];
+  const inside = placed
+    .map((block, idx) => ({ block, idx }))
+    .filter(({ block }) => isInFragileZone(puzzle, block))
+    .sort(
+      (a, b) =>
+        MATERIALS[b.block.material].mass - MATERIALS[a.block.material].mass || b.idx - a.idx
+    );
+  let load = inside.reduce((sum, e) => sum + MATERIALS[e.block.material].mass, 0);
+  const dropped: string[] = [];
+  for (const entry of inside) {
+    if (load <= zone.maxMass + 1e-9) break;
+    dropped.push(entry.block.blockId);
+    load -= MATERIALS[entry.block.material].mass;
+  }
+  return dropped;
+}
+
+function tier1IsSupported(block: PlacedBlock, tier0: PlacedBlock[]): boolean {
+  return tier0.some((base) => {
+    const baseSpec = MATERIALS[base.material];
+    const tol = base.material === 'iron' ? baseSpec.width * 0.72 : baseSpec.width * 0.56;
+    return Math.abs(block.x - base.x) <= tol;
+  });
+}
+
+/** Snaps overloading blocks off the beam; stacked blocks that lose their base fall too. */
+export function resolveFragileSpan(
+  puzzle: DailyPuzzle,
+  placed: PlacedBlock[]
+): { nextPlaced: PlacedBlock[]; dropped: PlacedBlock[] } {
+  const overload = new Set(getFragileOverload(puzzle, placed));
+  if (overload.size === 0) return { nextPlaced: placed, dropped: [] };
+  const dropped = placed.filter((b) => overload.has(b.blockId));
+  let kept = placed.filter((b) => !overload.has(b.blockId));
+  const tier0 = kept.filter((b) => b.tier === 0);
+  const orphaned = kept.filter((b) => b.tier === 1 && !tier1IsSupported(b, tier0));
+  if (orphaned.length > 0) {
+    const orphanIds = new Set(orphaned.map((b) => b.blockId));
+    kept = kept.filter((b) => !orphanIds.has(b.blockId));
+    dropped.push(...orphaned);
+  }
+  return { nextPlaced: kept, dropped };
 }
 
 export function resolveBlockPlacement(
@@ -451,12 +708,14 @@ export function resolveBlockPlacement(
   existingBlocks: PlacedBlock[],
   blockId: string,
   material: MaterialType,
-  rawX: number
+  rawX: number,
+  snapStepOverride?: number
 ): PlacedBlock | null {
+  if (!isMaterialInKit(puzzle, material)) return null;
   const spec = MATERIALS[material];
   const minX = -puzzle.beamHalfLength + spec.width / 2;
   const maxX = puzzle.beamHalfLength - spec.width / 2;
-  const x = roundSnap(Math.max(minX, Math.min(maxX, rawX)), spec.snapStep);
+  const x = roundSnap(Math.max(minX, Math.min(maxX, rawX)), snapStepOverride ?? spec.snapStep);
 
   for (const load of puzzle.fixedLoads) {
     if (rangesOverlap(x, spec.width, load.x, load.width)) {
@@ -893,4 +1152,349 @@ export function stepBlockSlip(
     brakedIds,
     changed,
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Master Architect Par Ghosts                                               */
+/* -------------------------------------------------------------------------- */
+
+export type ParTier = 'bronze' | 'silver' | 'gold';
+
+export type ParGhost = {
+  username: string;
+  blocks: PlacedBlock[];
+  tiltDeg: number;
+  blockCount: number;
+  overhang: number;
+  elapsedSec: number;
+  score: number;
+  isSeeded: true;
+  isPar: true;
+  parTier: ParTier;
+  parLabel: string;
+  parNominalDeg: number;
+};
+
+export const PAR_BENCHMARKS: Array<{
+  username: string;
+  tier: ParTier;
+  label: string;
+  nominalDeg: number;
+  elapsedSec: number;
+}> = [
+  { username: 'GALILEO', tier: 'bronze', label: 'BRONZE PAR', nominalDeg: 0.85, elapsedSec: 74 },
+  { username: 'BRUNEL', tier: 'silver', label: 'SILVER PAR', nominalDeg: 0.22, elapsedSec: 48 },
+  { username: 'NEWTON', tier: 'gold', label: 'GOLD PAR', nominalDeg: 0.04, elapsedSec: 31 },
+];
+
+/** Calm-air 60Hz settle (no gusts) used for benchmark tilts; deterministic. */
+export function simulateSettledTilt(
+  puzzle: DailyPuzzle,
+  placed: PlacedBlock[],
+  steps = 300
+): number {
+  if (placed.length === 0) return MAX_TILT_DEG;
+  const { wind: _ignoredWind, ...calm } = puzzle;
+  let state = createInitialPhysicsState(calm);
+  for (let i = 0; i < steps; i++) state = stepPhysics(calm, placed, state, FIXED_DT);
+  return Number(Math.abs(state.angleDeg).toFixed(2));
+}
+
+function rebuildWithShifts(
+  puzzle: DailyPuzzle,
+  base: PlacedBlock[],
+  shifts: number[]
+): PlacedBlock[] | null {
+  const out: PlacedBlock[] = [];
+  for (let i = 0; i < base.length; i++) {
+    const b = base[i];
+    if (!b) return null;
+    const placed = resolveBlockPlacement(
+      puzzle,
+      out,
+      b.blockId,
+      b.material,
+      b.x + (shifts[i] ?? 0) * 0.05,
+      0.05
+    );
+    if (!placed || placed.tier !== b.tier) return null;
+    out.push(placed);
+  }
+  return out;
+}
+
+/**
+ * Three permanent benchmark rigs computed from the day's own reference geometry: the
+ * reference is dialed with 0.05-unit vernier shifts until its real 60Hz settled tilt lands
+ * nearest each par target. They exist on every rig, including the first player on a new sub.
+ */
+export function buildParGhosts(puzzle: DailyPuzzle): ParGhost[] {
+  const base = rebuildWithShifts(
+    puzzle,
+    puzzle.referenceSolution,
+    puzzle.referenceSolution.map(() => 0)
+  );
+  if (!base) return [];
+  const n = base.length;
+
+  type Candidate = { blocks: PlacedBlock[]; tilt: number; effort: number; sig: string };
+  const candidates: Candidate[] = [];
+  const seen = new Set<string>();
+  const consider = (shifts: number[]): void => {
+    const blocks = rebuildWithShifts(puzzle, base, shifts);
+    if (!blocks) return;
+    const sig = blocks.map((b) => `${b.blockId}:${b.x}:${b.tier}`).join('|');
+    if (seen.has(sig)) return;
+    seen.add(sig);
+    if (!checkTargetReached(puzzle, blocks) || getFragileOverload(puzzle, blocks).length > 0) {
+      return;
+    }
+    candidates.push({
+      blocks,
+      tilt: simulateSettledTilt(puzzle, blocks),
+      effort: shifts.reduce((s, k) => s + Math.abs(k), 0),
+      sig,
+    });
+  };
+
+  consider(new Array<number>(n).fill(0));
+  for (let i = 0; i < n; i++) {
+    for (let k = -8; k <= 8; k++) {
+      if (k === 0) continue;
+      const shifts = new Array<number>(n).fill(0);
+      shifts[i] = k;
+      consider(shifts);
+    }
+    for (let j = i + 1; j < n; j++) {
+      for (let ki = -4; ki <= 4; ki++) {
+        for (let kj = -4; kj <= 4; kj++) {
+          if (ki === 0 || kj === 0) continue;
+          const shifts = new Array<number>(n).fill(0);
+          shifts[i] = ki;
+          shifts[j] = kj;
+          consider(shifts);
+        }
+      }
+      for (let l = j + 1; l < n; l++) {
+        for (let ki = -3; ki <= 3; ki++) {
+          for (let kj = -3; kj <= 3; kj++) {
+            for (let kl = -3; kl <= 3; kl++) {
+              if (ki === 0 || kj === 0 || kl === 0) continue;
+              const shifts = new Array<number>(n).fill(0);
+              shifts[i] = ki;
+              shifts[j] = kj;
+              shifts[l] = kl;
+              consider(shifts);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const used = new Set<string>();
+  const picked = new Map<ParTier, Candidate>();
+  for (const bench of [...PAR_BENCHMARKS].reverse()) {
+    let best: Candidate | null = null;
+    for (const c of candidates) {
+      if (used.has(c.sig)) continue;
+      if (
+        !best ||
+        Math.abs(c.tilt - bench.nominalDeg) < Math.abs(best.tilt - bench.nominalDeg) - 1e-9 ||
+        (Math.abs(Math.abs(c.tilt - bench.nominalDeg) - Math.abs(best.tilt - bench.nominalDeg)) <=
+          1e-9 &&
+          c.effort < best.effort)
+      ) {
+        best = c;
+      }
+    }
+    if (best) {
+      used.add(best.sig);
+      picked.set(bench.tier, best);
+    }
+  }
+
+  const ghosts: ParGhost[] = [];
+  for (const bench of PAR_BENCHMARKS) {
+    const c = picked.get(bench.tier);
+    if (!c) continue;
+    const overhang = getMaxOverhang(puzzle, c.blocks);
+    const score = Math.max(
+      10,
+      Math.max(0, 1000 - Math.round(c.tilt * 500)) +
+        Math.max(0, (5 - c.blocks.length) * 85) +
+        Math.round(overhang * 25)
+    );
+    ghosts.push({
+      username: bench.username,
+      blocks: c.blocks,
+      tiltDeg: c.tilt,
+      blockCount: c.blocks.length,
+      overhang,
+      elapsedSec: bench.elapsedSec,
+      score,
+      isSeeded: true,
+      isPar: true,
+      parTier: bench.tier,
+      parLabel: bench.label,
+      parNominalDeg: bench.nominalDeg,
+    });
+  }
+  return ghosts;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Practice showcase rigs (LAB / RIGS)                                       */
+/* -------------------------------------------------------------------------- */
+
+export type PracticeRigMeta = {
+  id: string;
+  title: string;
+  blurb: string;
+  recipe: RigRecipe;
+};
+
+const NO_MODS = { noBuild: false, wind: false, ballast: false, fragile: false };
+
+export const PRACTICE_RIGS: PracticeRigMeta[] = [
+  {
+    id: 'rolling-ballast',
+    title: 'Rolling Ballast',
+    blurb: 'A steel sphere rolls on a rail under the beam. Damp it with DMP or time your counterweight.',
+    recipe: { ...NO_MODS, kit: 'standard', ballast: true },
+  },
+  {
+    id: 'crosswind-gusts',
+    title: 'Crosswind Gusts',
+    blurb: 'Periodic gusts push the beam. A Rubber Damper absorbs 72% of the force.',
+    recipe: { ...NO_MODS, kit: 'standard', wind: true },
+  },
+  {
+    id: 'fragile-span',
+    title: 'Fragile Span',
+    blurb: 'Timber segment, MAX 2.5kg. Overload it and the blocks snap off.',
+    recipe: { ...NO_MODS, kit: 'standard', fragile: true },
+  },
+  {
+    id: 'no-damper-iron-truss',
+    title: 'No-Damper Iron Truss',
+    blurb: 'CDR, BRS and IRN only. Stack on Cast Iron to lock the truss.',
+    recipe: { ...NO_MODS, kit: 'iron-cedar' },
+  },
+  {
+    id: 'exclusion-zone',
+    title: 'Exclusion Zone',
+    blurb: 'No footings on the hatched span. Cantilever Hollow Cedar across the void.',
+    recipe: { ...NO_MODS, kit: 'standard', noBuild: true },
+  },
+];
+
+export function generatePracticeRig(index: number): DailyPuzzle {
+  const meta = PRACTICE_RIGS[Math.max(0, Math.min(PRACTICE_RIGS.length - 1, index))];
+  if (!meta) throw new Error('No practice rigs configured');
+  return buildRig(`practice-${meta.id}`, `practice:${meta.id}`, 0, meta.title, meta.recipe);
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Ballistic spin-tumble for blocks leaving the beam                         */
+/* -------------------------------------------------------------------------- */
+
+export type TumbleGeometry = {
+  pivotScreenX: number;
+  pivotScreenY: number;
+  pxPerM: number;
+  beamThicknessPx: number;
+};
+
+export type TumbleBody = {
+  id: string;
+  material: MaterialType;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  /** Degrees. */
+  rot: number;
+  /** Radians per second. */
+  omega: number;
+  /** Direction of the tipping edge (-1 left, 1 right). */
+  dir: -1 | 1;
+  age: number;
+  alpha: number;
+};
+
+const TIP_PHASE_SEC = 0.2;
+const TUMBLE_FADE_SEC = 0.28;
+const TUMBLE_MAX_AGE_SEC = 7;
+
+/**
+ * Spawns a tumbling body from a placed block. Velocity = beam tangential velocity at the
+ * block + slide speed along the beam; spin starts from the beam's angular velocity and the
+ * edge-tip torque adds on in `stepTumbleBody`.
+ */
+export function spawnTumbleBody(args: {
+  id: string;
+  block: PlacedBlock;
+  pivotX: number;
+  angleDeg: number;
+  angularVelDeg: number;
+  dir: -1 | 1;
+  slideSpeedMps: number;
+  geometry: TumbleGeometry;
+}): TumbleBody {
+  const { block, geometry: g, dir } = args;
+  const spec = MATERIALS[block.material];
+  const rad = (args.angleDeg * Math.PI) / 180;
+  const cosT = Math.cos(rad);
+  const sinT = Math.sin(rad);
+  const localX = (block.x - args.pivotX) * g.pxPerM;
+  const localY =
+    -g.beamThicknessPx / 2 - (spec.height * g.pxPerM) / 2 - (block.tier === 1 ? 0.48 * g.pxPerM : 0);
+  const rx = localX * cosT - localY * sinT;
+  const ry = localX * sinT + localY * cosT;
+  const beamOmega = (args.angularVelDeg * Math.PI) / 180;
+  const slidePx = args.slideSpeedMps * g.pxPerM;
+  return {
+    id: args.id,
+    material: block.material,
+    x: g.pivotScreenX + rx,
+    y: g.pivotScreenY + ry,
+    // v = omega x r (screen y points down, positive angle is clockwise)
+    vx: -beamOmega * ry + dir * slidePx * cosT,
+    vy: beamOmega * rx + dir * slidePx * sinT,
+    rot: args.angleDeg,
+    omega: beamOmega,
+    dir,
+    age: 0,
+    alpha: 1,
+  };
+}
+
+/** One fixed 60Hz step. Returns null when the body has faded out. */
+export function stepTumbleBody(
+  body: TumbleBody,
+  dt: number,
+  pxPerM: number,
+  viewW: number,
+  viewH: number
+): TumbleBody | null {
+  const spec = MATERIALS[body.material];
+  const age = body.age + dt;
+  if (age > TUMBLE_MAX_AGE_SEC) return null;
+
+  let omega = body.omega;
+  if (age <= TIP_PHASE_SEC) {
+    // Overhanging mass levers the block over the edge; heavier blocks tip with less spin.
+    omega += body.dir * (16 / (0.7 + spec.mass * 0.45)) * dt;
+  }
+  const vy = body.vy + GRAVITY * pxPerM * dt;
+  const x = body.x + body.vx * dt;
+  const y = body.y + vy * dt;
+  const rot = body.rot + ((omega * 180) / Math.PI) * dt;
+
+  const clearOfViewport = y - spec.height * pxPerM > viewH + 24 || Math.abs(x - viewW / 2) > viewW;
+  const alpha = clearOfViewport ? body.alpha - dt / TUMBLE_FADE_SEC : body.alpha;
+  if (alpha <= 0) return null;
+
+  return { ...body, x, y, vy, rot, omega, age, alpha };
 }

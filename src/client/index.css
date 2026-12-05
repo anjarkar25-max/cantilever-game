@@ -307,3 +307,24 @@ body,
 .target-pulse {
   animation: targetPulse 950ms ease-in-out infinite;
 }
+@keyframes stressCrack {
+  0% {
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0.95;
+  }
+}
+
+.stress-crack {
+  animation: stressCrack 140ms steps(3, end) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stress-crack {
+    animation: none;
+  }
+}
