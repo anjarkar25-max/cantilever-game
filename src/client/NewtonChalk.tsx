@@ -566,43 +566,172 @@ function bakeTypographicPortrait(lum: Float32Array): {
 /*  Compact Corner Badge SVG (Used During Gameplay in Top-Right)              */
 /* -------------------------------------------------------------------------- */
 
-function CompactNewtonSvg({ mood = 'challenge' }: { mood?: NewtonMood }): React.JSX.Element {
+type NewtonBustProps = {
+  mood?: NewtonMood;
+  /** Live beam tilt in degrees (positive = clockwise). */
+  angleDeg?: number;
+  /** True while the 2.5s equilibrium hold is filling. */
+  squint?: boolean;
+  /** True once certified at <= 0.05 deg. */
+  gold?: boolean;
+  /** Changes (non-zero) whenever a block tumbles or timber snaps; 0 clears. */
+  bonkKey?: number;
+};
+
+const CHALK = '#F7F5EE';
+const BRASS = '#D9B27A';
+const BRASS_HI = '#FCE09B';
+const BONK_MS = 900;
+
+function CompactNewtonSvg({
+  mood = 'challenge',
+  angleDeg = 0,
+  squint = false,
+  gold = false,
+  bonkKey = 0,
+}: NewtonBustProps): React.JSX.Element {
+  // Apple bonk: self-timed ~900ms window, cleared on unmount or when bonkKey resets to 0.
+  const [expiredKey, setExpiredKey] = useState<number>(0);
+  useEffect(() => {
+    if (bonkKey <= 0) return;
+    const tid = window.setTimeout(() => setExpiredKey(bonkKey), BONK_MS);
+    return () => window.clearTimeout(tid);
+  }, [bonkKey]);
+
+  const bonkActive = bonkKey > 0 && expiredKey !== bonkKey ? bonkKey : 0;
+  const bonk = bonkActive > 0;
+  const tension = Math.abs(angleDeg) > 12;
+  const mode = bonk ? 'bonk' : gold ? 'gold' : squint ? 'squint' : tension ? 'tension' : 'track';
+
+  const pupilDx = clamp(angleDeg / 15, -1, 1) * 1.7;
+  const pupilDy = mode === 'tension' ? -0.5 : 0;
+  const lean = mode === 'tension' ? -Math.sign(angleDeg) * 3 : 0;
+  const browLift = mode === 'tension' || mode === 'bonk' ? -2.4 : mode === 'squint' ? 1.2 : 0;
+  const eyeScaleY = mode === 'bonk' ? 1.3 : mode === 'squint' ? 0.5 : 1;
+  const monocleEyeScaleY = mode === 'squint' ? 0.36 : eyeScaleY;
+
+  const browPaths =
+    mood === 'quizzical'
+      ? ['M 38 37.5 Q 43 35 47.5 37.5', 'M 52.5 36 Q 57 32 62 35']
+      : mood === 'impressed'
+        ? ['M 38 37 Q 43 34.5 47.5 36.5', 'M 52.5 36.5 Q 57 34.5 62 37']
+        : ['M 38 36.5 Q 43 36 47.5 38', 'M 52.5 38 Q 57 36 62 36.5'];
+
+  const mouth =
+    mode === 'bonk'
+      ? null
+      : mode === 'gold'
+        ? 'M 44.5 59.5 Q 50 60.5 56.5 55.5'
+        : mode === 'tension'
+          ? 'M 44.5 60 Q 47 58.4 50 60 Q 53 61.6 56 59.6'
+          : mode === 'squint'
+            ? 'M 45.5 59.5 L 54.5 59.5'
+            : mood === 'impressed'
+              ? 'M 44.5 58 Q 50 62 55.5 58'
+              : 'M 45 59.5 Q 50 60.8 55 59';
+
   return (
-    <svg viewBox="55 15 150 155" className="h-11 w-11" aria-label="Sir Isaac Newton badge">
-      <g fill="none" stroke="#F7F5EE" strokeLinecap="round" strokeLinejoin="round">
-        <path
-          d="M 130 20 C 94 20 72 42 70 76 C 63 94 62 118 69 138 C 63 152 68 168 82 173 C 92 176 102 168 104 156 L 156 156 C 158 168 168 176 178 173 C 192 168 197 152 191 138 C 198 118 197 94 190 76 C 188 42 166 20 130 20 Z"
-          fill="#151C26"
-          strokeWidth="4"
-        />
-        <path
-          d="M 97 72 C 97 48 112 36 130 36 C 148 36 163 48 163 72 C 164 103 157 130 144 144 C 137 151 123 151 116 144 C 103 130 96 103 97 72 Z"
-          fill="#222C3B"
-          strokeWidth="3.6"
-        />
-        <path
-          d={
-            mood === 'impressed'
-              ? 'M 105 81 Q 114 75 123 80 M 137 80 Q 146 75 155 81'
-              : mood === 'quizzical'
-                ? 'M 105 84 Q 114 80 123 85 M 136 80 Q 146 72 155 78'
-                : 'M 105 81 Q 114 78 124 85 M 136 85 Q 146 78 155 81'
-          }
-          strokeWidth="3.6"
-        />
-        <circle cx="115" cy="92" r="3" fill="#FCE09B" stroke="none" />
-        <circle cx="145" cy="92" r="3" fill="#FCE09B" stroke="none" />
-        <path d="M 130 84 L 128 110 C 127 113 132 115 135 112" strokeWidth="3.1" />
-        <path
-          d={
-            mood === 'impressed'
-              ? 'M 118 125 Q 130 133 142 124'
-              : mood === 'quizzical'
-                ? 'M 120 127 Q 130 124 140 127'
-                : 'M 119 126 Q 130 129 142 124'
-          }
-          strokeWidth="3.2"
-        />
+    <svg
+      viewBox="0 0 100 100"
+      className="h-11 w-11 overflow-visible"
+      aria-label="Sir Isaac Newton badge"
+      data-newton-mode={mode}
+    >
+      {/* Brass laurel glint behind the bust (gold approval) */}
+      <g
+        className="nw-ease"
+        style={{ opacity: mode === 'gold' ? 1 : 0 }}
+        fill="none"
+        stroke={BRASS_HI}
+        strokeLinecap="round"
+      >
+        <path d="M 14 70 C 6 52 8 34 20 20" strokeWidth="2.4" />
+        <path d="M 86 70 C 94 52 92 34 80 20" strokeWidth="2.4" />
+        <path d="M 10 56 l -5 -3 M 9 44 l -5 -4 M 13 32 l -4 -4 M 90 56 l 5 -3 M 91 44 l 5 -4 M 87 32 l 4 -4" strokeWidth="1.8" />
+        <path d="M 88 14 l 0 7 M 84.5 17.5 l 7 0" strokeWidth="1.4" />
+      </g>
+
+      <g className="nw-ease-slow" style={{ transform: `rotate(${lean}deg)`, transformOrigin: '50px 95px' }}>
+        <g key={mode === 'gold' ? 'nod' : 'still'} className={mode === 'gold' ? 'nw-nod' : undefined}>
+          <g fill="none" stroke={CHALK} strokeLinecap="round" strokeLinejoin="round">
+            {/* Shoulders and coat */}
+            <path d="M 12 100 C 14 84 30 78 50 78 C 70 78 86 84 88 100 Z" fill="#151C26" strokeWidth="2" />
+            {/* Brass buttons / cravat */}
+            <path d="M 44 78 L 50 90 L 56 78" stroke={BRASS} strokeWidth="1.8" />
+            <circle cx="50" cy="94" r="1.2" fill={BRASS} stroke="none" />
+            {/* Wig */}
+            <path
+              d="M 50 7 C 26 7 15 26 17 48 C 15 64 19 78 28 85 C 34 79 36 70 36 62 L 64 62 C 64 70 66 79 72 85 C 81 78 85 64 83 48 C 85 26 74 7 50 7 Z"
+              fill="#1A212C"
+              strokeWidth="2.2"
+            />
+            <path d="M 24 40 C 22 54 26 66 31 74 M 76 40 C 78 54 74 66 69 74" strokeWidth="1.2" strokeOpacity="0.55" />
+            {/* Face */}
+            <path
+              d="M 34 44 C 34 28 42 24 50 24 C 58 24 66 28 66 44 C 66 58 60 69 50 69 C 40 69 34 58 34 44 Z"
+              fill="#222C3B"
+              strokeWidth="1.8"
+            />
+            {/* Brows */}
+            {browPaths.map((d) => (
+              <g key={d} className="nw-ease" style={{ transform: `translateY(${browLift}px)` }}>
+                <path d={d} strokeWidth="1.9" />
+              </g>
+            ))}
+            {/* Eyes: sockets with clamped tracking pupils */}
+            {[43, 57].map((cx) => {
+              const sy = cx === 57 ? monocleEyeScaleY : eyeScaleY;
+              return (
+                <g key={cx} className="nw-ease nw-box" style={{ transform: `scaleY(${sy})` }}>
+                  <ellipse cx={cx} cy="44" rx="4.6" ry="3.7" fill="#0b0e14" strokeWidth="1.1" />
+                  <circle
+                    className="nw-ease"
+                    cx={cx}
+                    cy="44"
+                    r="1.9"
+                    fill={BRASS_HI}
+                    stroke="none"
+                    style={{ transform: `translate(${pupilDx}px, ${pupilDy}px)` }}
+                  />
+                </g>
+              );
+            })}
+            {/* Nose */}
+            <path d="M 50 45 L 48.4 54 C 48 56 51 57 53 55.4" strokeWidth="1.6" />
+            {/* Mouth */}
+            {mouth ? (
+              <path d={mouth} strokeWidth="1.8" />
+            ) : (
+              <ellipse cx="50" cy="60" rx="2.6" ry="3.2" fill="#0b0e14" strokeWidth="1.5" />
+            )}
+          </g>
+
+          {/* Brass monocle drops over the right eye while the hold fills */}
+          <g
+            className="nw-ease-slow"
+            style={{ transform: `translateY(${mode === 'squint' ? 0 : -16}px)`, opacity: mode === 'squint' ? 1 : 0 }}
+          >
+            <circle cx="57" cy="44" r="7.2" fill={BRASS_HI} fillOpacity="0.12" stroke={BRASS} strokeWidth="1.9" />
+            <path d="M 57 51.2 C 60 58 66 62 68 72" fill="none" stroke={BRASS} strokeWidth="1" strokeOpacity="0.8" />
+            <path d="M 53 40.5 Q 55 39 57.5 39.4" fill="none" stroke={CHALK} strokeWidth="1" strokeOpacity="0.8" strokeLinecap="round" />
+          </g>
+
+          {/* Tension: sweat drop with glint */}
+          <g className="nw-ease" style={{ opacity: mode === 'tension' ? 1 : 0, transform: `translateY(${mode === 'tension' ? 0 : -3}px)` }}>
+            <path d="M 69 30 C 66.2 34.4 65.4 36.4 65.4 38 A 3.6 3.6 0 0 0 72.6 38 C 72.6 36.4 71.8 34.4 69 30 Z" fill="#CFE8F5" fillOpacity="0.9" stroke={CHALK} strokeWidth="0.8" />
+            <path d="M 67.6 38 Q 67.6 39.8 69.2 40.4" fill="none" stroke="#fff" strokeWidth="0.9" strokeLinecap="round" />
+          </g>
+
+          {/* Apple bonk: red-brass apple lands on the wig */}
+          {bonk && (
+            <g key={bonkActive} className="nw-apple">
+              <path d="M 50 7.4 C 43 1.8 36 6 37 12.5 C 38 19 44 22 50 19.8 C 56 22 62 19 63 12.5 C 64 6 57 1.8 50 7.4 Z" fill="#B8432F" stroke={BRASS_HI} strokeWidth="1.6" strokeLinejoin="round" />
+              <path d="M 50 7.4 C 50 4.6 51 2.6 53 1.2" fill="none" stroke={BRASS} strokeWidth="1.8" strokeLinecap="round" />
+              <path d="M 53 3.4 C 56 0.6 60 1.2 61 3 C 58.6 5 55 5 53 3.4 Z" fill="#7F9A4B" stroke={BRASS} strokeWidth="0.8" />
+              <path d="M 42 11 Q 42.6 8.6 45 8" fill="none" stroke="#fff" strokeOpacity="0.7" strokeWidth="1.2" strokeLinecap="round" />
+            </g>
+          )}
+        </g>
       </g>
     </svg>
   );
@@ -920,11 +1049,19 @@ export function NewtonCornerQuip({
   mood,
   visible,
   onToggle,
+  angleDeg,
+  squint,
+  gold,
+  bonkKey,
 }: {
   line: string;
   mood: NewtonMood;
   visible: boolean;
   onToggle: () => void;
+  angleDeg?: number;
+  squint?: boolean;
+  gold?: boolean;
+  bonkKey?: number;
 }): React.JSX.Element {
   const [typed, setTyped] = useState<{ text: string; count: number }>({
     text: line,
@@ -979,7 +1116,13 @@ export function NewtonCornerQuip({
           boxShadow: '0 6px 16px rgba(0,0,0,0.45), inset 0 0 10px rgba(224,176,79,0.22)',
         }}
       >
-        <CompactNewtonSvg mood={mood} />
+        <CompactNewtonSvg
+          mood={mood}
+          {...(angleDeg !== undefined ? { angleDeg } : {})}
+          {...(squint !== undefined ? { squint } : {})}
+          {...(gold !== undefined ? { gold } : {})}
+          {...(bonkKey !== undefined ? { bonkKey } : {})}
+        />
       </button>
     </div>
   );

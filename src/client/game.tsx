@@ -68,6 +68,20 @@ import {
 } from '../shared/physics';
 import { soundEngine } from './audio';
 import {
+  capped,
+  EquilibriumHalo,
+  type FloatPopup,
+  FxLayer,
+  makeConfetti,
+  makeDustPuff,
+  MAX_POPUPS,
+  MAX_SPARKS,
+  nextFxId,
+  type PopupTone,
+  type Spark,
+  useBoardShake,
+} from './juice';
+import {
   getNewtonChallengeLine,
   getNewtonWinLine,
   NewtonCornerQuip,
@@ -483,6 +497,14 @@ function CantileverGame(): React.JSX.Element {
   const [replayGhost, setReplayGhost] = useState<GhostBlueprint | null>(null);
   const [tumbleToast, setTumbleToast] = useState<string | null>(null);
 
+  // Upgrade 2/3: visual-only juice (floating callouts, dust, confetti, shake, Newton apple bonk)
+  const [popups, setPopups] = useState<FloatPopup[]>([]);
+  const [sparks, setSparks] = useState<Spark[]>([]);
+  const [shakeId, setShakeId] = useState(0);
+  const [bonkKey, setBonkKey] = useState(0);
+  const seenTumbleIdsRef = useRef<Set<string>>(new Set());
+  const lastLandingRef = useRef<{ id: string; at: number }>({ id: '', at: 0 });
+
   // Sprint F: Animated Ghost Replay + Live Head-to-Head Duel State
   const [replayActive, setReplayActive] = useState(false);
   const [replayDone, setReplayDone] = useState(false);
@@ -579,6 +601,59 @@ function CantileverGame(): React.JSX.Element {
   const lastHoldStepRef = useRef<number>(-1);
   const lastWarnSigRef = useRef<string>('');
   const lastBrakeSigRef = useRef<string>('');
+
+  const clearJuice = useCallback(() => {
+    setPopups([]);
+    setSparks([]);
+    setShakeId(0);
+    setBonkKey(0);
+    seenTumbleIdsRef.current = new Set();
+    lastLandingRef.current = { id: '', at: 0 };
+  }, []);
+  const spawnPopup = useCallback((x: number, y: number, text: string, tone: PopupTone) => {
+    const cx = Math.max(60, Math.min(VIEW_W - 60, x));
+    setPopups((prev) => capped(prev, [{ id: nextFxId(), x: cx, y, text, tone }], MAX_POPUPS));
+  }, []);
+  const removePopup = useCallback((id: number) => {
+    setPopups((prev) => prev.filter((p) => p.id !== id));
+  }, []);
+  const removeSpark = useCallback((id: number) => {
+    setSparks((prev) => prev.filter((p) => p.id !== id));
+  }, []);
+  /** Landing callout + dust puff for a block that just touched the beam. Display only. */
+  const spawnLanding = useCallback(
+    (block: PlacedBlock, magLocked: boolean) => {
+      const stamp = Date.now();
+      const last = lastLandingRef.current;
+      if (last.id === block.blockId && stamp - last.at < 150) return;
+      lastLandingRef.current = { id: block.blockId, at: stamp };
+      const cur = puzzleRef.current;
+      const live = physicsRef.current;
+      const rad = (live.angleDeg * Math.PI) / 180;
+      const dxPx = (block.x - cur.pivotX) * PX_PER_M;
+      const px = VIEW_W / 2 + cur.pivotX * PX_PER_M + dxPx * Math.cos(rad);
+      const beamY = PIVOT_SCREEN_Y + dxPx * Math.sin(rad) - BEAM_THICKNESS_PX / 2;
+      const topY = beamY - block.tier * 22;
+      const mass = MATERIALS[block.material].mass;
+      const torque = mass * 9.81 * (block.x - cur.pivotX);
+      const gusting = Boolean(cur.wind) && live.windIntensity > 0.15;
+      if (block.material === 'rubber' && gusting) {
+        spawnPopup(px, topY - 30, 'DAMPED -72% WIND!', 'emerald');
+      } else if (magLocked) {
+        spawnPopup(px, topY - 30, 'MAG-LOCKED!', 'brass');
+      } else {
+        spawnPopup(
+          px,
+          topY - 30,
+          `+${mass.toFixed(1)} kg · ${torque >= 0 ? '+' : '-'}${Math.abs(torque).toFixed(1)} N·m`,
+          'brass'
+        );
+      }
+      setSparks((prev) => capped(prev, makeDustPuff(px, topY), MAX_SPARKS));
+      soundEngine.playClank(block.material);
+    },
+    [spawnPopup]
+  );
 
   // Mirror latest render values into refs for the rAF loop and pointer handlers
   useLayoutEffect(() => {
@@ -711,6 +786,7 @@ function CantileverGame(): React.JSX.Element {
     setFragileSnapAt(0);
     setReplayGhost(null);
     setTumbleToast(null);
+    clearJuice();
     slipTimersRef.current = {};
     placedTimestampsRef.current = {};
     lastHoldStepRef.current = -1;
@@ -775,7 +851,7 @@ function CantileverGame(): React.JSX.Element {
       active = false;
       clearReplayTimers();
     };
-  }, [puzzle, playMode, dayOffset, speakNewton, clearReplayTimers]);
+  }, [puzzle, playMode, dayOffset, speakNewton, clearReplayTimers, clearJuice]);
 
   // Subscribe to Devvit Realtime solve pulses
   useEffect(() => {
@@ -1535,6 +1611,7 @@ function CantileverGame(): React.JSX.Element {
             nextBlock.material
           );
           triggerDropAnim(nextBlock.blockId);
+          spawnLanding(nextBlock, stackedOnIron || nextBlock.material === 'iron');
 
           if (!firstBlockTelemetryRef.current) {
             firstBlockTelemetryRef.current = true;
@@ -1573,6 +1650,7 @@ function CantileverGame(): React.JSX.Element {
     triggerSnapFx,
     triggerDropAnim,
     clearOptimizeWait,
+    spawnLanding,
   ]);
 
   const handleReset = () => {
@@ -1603,6 +1681,7 @@ function CantileverGame(): React.JSX.Element {
     setFragileSnapAt(0);
     setReplayGhost(null);
     setTumbleToast(null);
+    clearJuice();
     slipTimersRef.current = {};
     placedTimestampsRef.current = {};
     lastHoldStepRef.current = -1;
@@ -2013,6 +2092,31 @@ function CantileverGame(): React.JSX.Element {
     return () => window.clearTimeout(timer);
   }, [fragileOverloadSig, physics.isSolved, showTumbleToast, speakNewton]);
 
+  useBoardShake(svgRef, shakeId);
+
+  // Tumble / snap juice: fires once per newly spawned ballistic body. Visual and audio only.
+  useEffect(() => {
+    const seen = seenTumbleIdsRef.current;
+    const fresh = fallingBlocks.filter((b) => !seen.has(b.id));
+    seenTumbleIdsRef.current = new Set(fallingBlocks.map((b) => b.id));
+    const first = fresh[0];
+    if (!first) return;
+    const snapped = fresh.some((b) => b.id.includes('-frag-'));
+    const at = snapped ? (fresh.find((b) => b.id.includes('-frag-')) ?? first) : first;
+    spawnPopup(at.x, at.y - 26, snapped ? 'TIMBER SNAPPED!' : 'TAX COLLECTED!', 'red');
+    setShakeId(nextFxId());
+    setBonkKey(nextFxId());
+  }, [fallingBlocks, spawnPopup]);
+
+  // Certification confetti from the fulcrum (24 sparks, 36 for GOLD). Auto-cleaned by each spark.
+  useEffect(() => {
+    if (certifiedTiltDeg === null) return;
+    const cx = VIEW_W / 2 + puzzleRef.current.pivotX * PX_PER_M;
+    setSparks((prev) =>
+      capped(prev, makeConfetti(cx, PIVOT_SCREEN_Y, certifiedTiltDeg <= GOLD_TOLERANCE_DEG), MAX_SPARKS)
+    );
+  }, [certifiedTiltDeg]);
+
   const bubbleOffsetPx = Math.max(-72, Math.min(72, -physics.angleDeg * 7.2));
   const bubbleColor = isDeadLevel
     ? 'var(--accent-gold)'
@@ -2189,6 +2293,10 @@ function CantileverGame(): React.JSX.Element {
             mood={newtonMood}
             visible={newtonBubbleOpen}
             onToggle={() => setNewtonBubbleOpen((v) => !v)}
+            angleDeg={physics.angleDeg}
+            squint={holdProgress > 0 && physics.isBalanced && !physics.isSolved}
+            gold={certifiedTiltDeg !== null && certifiedTiltDeg <= GOLD_TOLERANCE_DEG}
+            bonkKey={bonkKey}
           />
         )}
 
@@ -2650,6 +2758,9 @@ function CantileverGame(): React.JSX.Element {
               strokeOpacity={0.14}
               strokeWidth={1.5}
             />
+            {holdProgress > 0 && physics.isBalanced && !physics.isSolved && (
+              <EquilibriumHalo progress={holdProgress} baseRadius={ringRadius} />
+            )}
             {holdProgress > 0 && (
               <circle
                 r={ringRadius}
@@ -2677,6 +2788,8 @@ function CantileverGame(): React.JSX.Element {
             <line x1={-36} y1={42} x2={36} y2={42} stroke="currentColor" strokeOpacity={0.4} strokeWidth={2} />
             <circle cx={0} cy={2} r={4.5} fill="var(--accent-brass)" />
           </g>
+
+          <FxLayer popups={popups} sparks={sparks} onPopupDone={removePopup} onSparkDone={removeSpark} />
 
           {/* Physical Carpenter's Spirit Level Mounted Below Fulcrum */}
           <g transform={`translate(${VIEW_W / 2}, 324)`} pointerEvents="none">

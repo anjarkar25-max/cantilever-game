@@ -157,6 +157,34 @@ class SoundEngine {
     osc.stop(now + 0.1);
   }
 
+  /** Crisp metallic landing clank: two inharmonic partials plus a short noise tick. */
+  public playClank(material: MaterialType): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const base = material === 'brass' ? 880 : material === 'iron' ? 660 : material === 'lead' ? 520 : 740;
+    [base, base * 2.76].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(freq, now);
+      osc.frequency.exponentialRampToValueAtTime(freq * 0.9, now + 0.1);
+      gain.gain.setValueAtTime(idx === 0 ? 0.045 : 0.02, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.12);
+    });
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer(ctx, 0.03);
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(0.05, now);
+    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.03);
+    src.connect(ng);
+    ng.connect(ctx.destination);
+    src.start(now);
+  }
   public playBallastClink(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
