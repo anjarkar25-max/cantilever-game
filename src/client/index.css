@@ -438,3 +438,95 @@ body,
     transition: none;
   }
 }
+
+/* Newton copperplate bust: head nod, apple recoil, tension glints, splash theme tuning. */
+.nw-nod-box {
+  transform-origin: 50% 90%;
+  animation: nwNod 700ms ease-in-out 1;
+}
+@keyframes nwRecoil {
+  0%,
+  16% {
+    transform: translateY(0) scale(1, 1);
+  }
+  26% {
+    transform: translateY(3px) scale(1.05, 0.9);
+  }
+  42% {
+    transform: translateY(-1.5px) scale(0.98, 1.03);
+  }
+  60%,
+  100% {
+    transform: translateY(0) scale(1, 1);
+  }
+}
+.nw-recoil {
+  transform-origin: 50% 100%;
+  animation: nwRecoil 900ms ease-out 1;
+}
+@keyframes nwRimAmber {
+  0%,
+  100% {
+    box-shadow: 0 0 0 1px rgba(255, 176, 64, 0.35), 0 0 4px 0 rgba(255, 150, 40, 0.3);
+  }
+  50% {
+    box-shadow: 0 0 0 2px rgba(255, 176, 64, 0.95), 0 0 11px 2px rgba(255, 150, 40, 0.75);
+  }
+}
+.nw-rim-amber {
+  animation: nwRimAmber 640ms ease-in-out infinite;
+}
+@keyframes nwSweat {
+  0% {
+    transform: translateY(-2px);
+    opacity: 0.2;
+  }
+  35% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(5px);
+    opacity: 0.15;
+  }
+}
+.nw-sweat {
+  animation: nwSweat 900ms ease-in infinite;
+}
+@keyframes nwGlint {
+  0%,
+  100% {
+    opacity: 0.2;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+.nw-glint {
+  animation: nwGlint 900ms ease-in-out infinite;
+}
+@keyframes nwShimmer {
+  0%,
+  100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+.nw-shimmer {
+  animation: nwShimmer 1.3s ease-in-out infinite;
+}
+/* PAPER: gold engraving reads as dark sepia ink printed on parchment. */
+.nw-ink-paper {
+  filter: grayscale(1) sepia(0.9) saturate(1.5) contrast(1.45) brightness(0.55);
+}
+@media (prefers-reduced-motion: reduce) {
+  .nw-nod-box,
+  .nw-recoil,
+  .nw-rim-amber,
+  .nw-sweat,
+  .nw-glint,
+  .nw-shimmer {
+    animation: none;
+  }
+}

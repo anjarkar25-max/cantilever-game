@@ -2180,6 +2180,7 @@ function CantileverGame(): React.JSX.Element {
       {showNewtonIntro && (
         <NewtonIntroModal
           puzzle={puzzle}
+          theme={theme}
           onAccept={() => {
             setShowNewtonIntro(false);
             startTimeRef.current = Date.now();
