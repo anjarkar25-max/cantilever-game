@@ -53,6 +53,7 @@ import {
   recordPunchTier,
 } from '../core/insight';
 
+import { awardFlair } from '../core/flair';
 import { formatMassKg, isMaterialType, readGlobalStats, recordSolveStats } from '../core/stats';
 
 type ErrorResponse = {
@@ -678,26 +679,15 @@ api.post('/submit', async (c) => {
     ]);
     const globalStats = await readGlobalStats(dateKey, insight).catch(() => undefined);
 
-    let flairAwarded: string | undefined;
-    if (isPersonalBest && rawUsername && context.subredditName && dateKey === getUtcDateKey(0)) {
-      const flairText =
-        clampedTilt <= GOLD_TOLERANCE_DEG
-          ? `CANTILEVER · GOLD ${clampedTilt.toFixed(2)}°`
-          : clampedTilt <= 0.25
-            ? `CANTILEVER · ${clampedTilt.toFixed(2)}° Precision`
-            : `CANTILEVER · ${streak.current}-Day Architect`;
-      try {
-        await reddit.setUserFlair({
-          subredditName: context.subredditName,
-          username: rawUsername,
-          text: flairText,
-        });
-        flairAwarded = flairText;
-      } catch (flairErr) {
-        console.warn('User flair update skipped:', flairErr);
-      }
-    }
-
+    const flairAwarded =
+      isPersonalBest && dateKey === getUtcDateKey(0)
+        ? await awardFlair({
+            subredditName: context.subredditName,
+            username: rawUsername ?? undefined,
+            tiltDeg: clampedTilt,
+            streak: streak.current,
+          })
+        : undefined;
     if (isPersonalBest) {
       try {
         const pulse: RealtimeSolvePulse = {

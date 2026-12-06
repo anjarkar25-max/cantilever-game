@@ -1,4 +1,5 @@
 import './index.css';
+import { MiniBlueprintSvg } from './MiniBlueprintSvg';
 
 import { telemetry } from '@devvit/analytics/client/reddit';
 import { connectRealtime, context } from '@devvit/web/client';
@@ -89,6 +90,36 @@ import {
   type NewtonMood,
 } from './NewtonChalk';
 
+const PODIUM_RIBBONS = [
+  { label: '1ST', bg: '#d4a843', fg: '#0b0e14' },
+  { label: '2ND', bg: '#c3cad3', fg: '#0b0e14' },
+  { label: '3RD', bg: '#b87333', fg: '#0b0e14' },
+] as const;
+type DraftingTheme = 'slate' | 'paper' | 'blueprint';
+const THEME_STORAGE_KEY = 'cantilever:theme';
+const THEME_LABEL: Record<DraftingTheme, string> = {
+  slate: 'SLATE',
+  paper: 'PAPER',
+  blueprint: 'BLUE',
+};
+function nextTheme(current: DraftingTheme): DraftingTheme {
+  return current === 'slate' ? 'paper' : current === 'paper' ? 'blueprint' : 'slate';
+}
+function readStoredTheme(): DraftingTheme {
+  try {
+    const v = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return v === 'paper' || v === 'blueprint' ? v : 'slate';
+  } catch {
+    return 'slate';
+  }
+}
+function writeStoredTheme(theme: DraftingTheme): void {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    // Storage can be blocked inside the iframe; the theme still applies for this session.
+  }
+}
 const GHOST_HINT_STORAGE_KEY = 'cantilever:ghost-hint-seen';
 
 function readGhostHintSeen(): boolean {
@@ -467,9 +498,11 @@ function CantileverGame(): React.JSX.Element {
     activeDateKey,
   ]);
 
-  const [darkMode, setDarkMode] = useState<boolean>(() =>
-    typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches
-  );
+  const [theme, setTheme] = useState<DraftingTheme>(readStoredTheme);
+  const darkMode = theme !== 'paper';
+  useEffect(() => {
+    writeStoredTheme(theme);
+  }, [theme]);
   const [soundOn, setSoundOn] = useState(true);
   const [placed, setPlaced] = useState<PlacedBlock[]>([]);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
@@ -2141,6 +2174,7 @@ function CantileverGame(): React.JSX.Element {
       className={`drafting-grid relative flex h-screen w-screen flex-col justify-between overflow-hidden ${
         darkMode ? 'dark-drafting' : ''
       }`}
+      data-theme={theme}
     >
       {/* Opening Full-Screen Typographic Sir Isaac Newton Challenge */}
       {showNewtonIntro && (
@@ -2275,11 +2309,11 @@ function CantileverGame(): React.JSX.Element {
 
           <button
             type="button"
-            onClick={() => setDarkMode((d) => !d)}
-            title="Toggle drafting theme"
+            onClick={() => setTheme(nextTheme)}
+            title={`Drafting theme: ${THEME_LABEL[theme]}. Click to cycle SLATE / PAPER / BLUEPRINT`}
             className="tabular-mono cursor-pointer rounded border border-current/25 px-2 py-1 text-xs transition hover:bg-current/10"
           >
-            {darkMode ? 'LIGHT' : 'DARK'}
+            {THEME_LABEL[theme]}
           </button>
         </div>
       </header>
@@ -4161,7 +4195,7 @@ function CantileverGame(): React.JSX.Element {
                         color: 'var(--accent-emerald)',
                       }}
                     >
-                      USER FLAIR UPDATED · {flairAwarded}
+                      FLAIR AWARDED · {flairAwarded}
                     </div>
                   )}
 
@@ -4350,11 +4384,12 @@ function CantileverGame(): React.JSX.Element {
                         <span>{leaderboardOpen ? '▴' : '▾'}</span>
                       </button>
                       {leaderboardOpen && (
-                        <ul className="mt-1 max-h-36 overflow-y-auto rounded border border-current/15">
+                        <ul className="mt-1 max-h-72 overflow-y-auto rounded border border-current/15">
                           {community.sampleGhosts.map((ghost, idx) => {
                             const isSelf =
                               Boolean(context.username) &&
                               ghost.username.toLowerCase() === context.username?.toLowerCase();
+                            const ribbon = idx < 3 ? PODIUM_RIBBONS[idx] : undefined;
                             return (
                               <li key={ghost.username} className="border-b border-current/10 last:border-b-0">
                                 <button
@@ -4362,21 +4397,38 @@ function CantileverGame(): React.JSX.Element {
                                   disabled={isSelf}
                                   onClick={() => beginDuel(ghost)}
                                   title={isSelf ? 'This is you' : `Duel u/${ghost.username}`}
-                                  className="tabular-mono group flex w-full cursor-pointer items-center gap-2 px-2.5 py-1 text-left text-[10.5px] transition hover:bg-current/10 disabled:cursor-default disabled:hover:bg-transparent"
+                                  className="tabular-mono group flex w-full cursor-pointer flex-col gap-0.5 px-2.5 py-1 text-left text-[10.5px] transition hover:bg-current/10 disabled:cursor-default disabled:hover:bg-transparent"
                                 >
-                                  <span className="w-5 opacity-60">#{idx + 1}</span>
-                                  <span className="min-w-0 flex-1 truncate font-semibold">
-                                    {ghostName(ghost)}
+                                  <span className="flex w-full items-center gap-2">
+                                    {ribbon ? (
+                                      <span
+                                        className="w-7 rounded-sm px-1 py-px text-center text-[8.5px] font-extrabold"
+                                        style={{ backgroundColor: ribbon.bg, color: ribbon.fg }}
+                                      >
+                                        {ribbon.label}
+                                      </span>
+                                    ) : (
+                                      <span className="w-7 text-center opacity-60">#{idx + 1}</span>
+                                    )}
+                                    <span className="min-w-0 flex-1 truncate font-semibold">
+                                      {ghostName(ghost)}
+                                    </span>
+                                    <span style={{ color: 'var(--accent-emerald)' }}>
+                                      {ghost.tiltDeg.toFixed(2)}°
+                                    </span>
+                                    <span
+                                      className="w-14 text-right text-[9.5px] font-bold opacity-55 transition group-hover:opacity-100"
+                                      style={{ color: 'var(--accent-brass)' }}
+                                    >
+                                      {isSelf ? 'YOU' : '⚔ DUEL'}
+                                    </span>
                                   </span>
-                                  <span style={{ color: 'var(--accent-emerald)' }}>
-                                    {ghost.tiltDeg.toFixed(2)}°
-                                  </span>
-                                  <span
-                                    className="w-14 text-right text-[9.5px] font-bold opacity-55 transition group-hover:opacity-100"
-                                    style={{ color: 'var(--accent-brass)' }}
-                                  >
-                                    {isSelf ? 'YOU' : '⚔️ DUEL'}
-                                  </span>
+                                  <MiniBlueprintSvg
+                                    blocks={ghost.blocks}
+                                    tiltDeg={ghost.tiltDeg}
+                                    puzzle={puzzle}
+                                    className="opacity-90"
+                                  />
                                 </button>
                               </li>
                             );

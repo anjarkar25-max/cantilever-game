@@ -14,8 +14,8 @@
 }
 
 .dark-drafting {
-  --paper-bg: #13171d;
-  --paper-surface: #1b212a;
+  --paper-bg: #0b0e14;
+  --paper-surface: #151b25;
   --paper-grid: rgba(214, 224, 238, 0.06);
   --paper-grid-major: rgba(214, 224, 238, 0.12);
   --ink-primary: #eef1f5;
@@ -26,6 +26,22 @@
   --accent-terracotta: #e36a4f;
 }
 
+/* Cyanotype blueprint: Prussian navy, ice-white grid, cyan labels, brass accents. */
+[data-theme='blueprint'] {
+  --paper-bg: #0b2447;
+  --paper-surface: #11305c;
+  --paper-grid: rgba(186, 230, 253, 0.16);
+  --paper-grid-major: rgba(186, 230, 253, 0.28);
+  --ink-primary: #e6f6ff;
+  --ink-muted: #8fc4e3;
+  --accent-brass: #f0c05a;
+  --accent-gold: #ffd77a;
+  --accent-emerald: #5eead4;
+  --accent-terracotta: #ff8b6b;
+}
+[data-theme='blueprint'] .chalkboard-slate {
+  background-color: #08193a;
+}
 html,
 body,
 #root {
