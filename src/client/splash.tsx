@@ -6,113 +6,18 @@ import { createRoot } from 'react-dom/client';
 import { GlobalCounterStrip, LiveTicker } from './CommunityStats';
 import { type DailyStateResponse, getMechanicLabel, promotedRigToPuzzle } from '../shared/api';
 import { generateDailyPuzzle, getUtcDateKey } from '../shared/physics';
-import newtonBustUrl from './assets/newton-portrait.webp';
-
-type NewtonChip = { label: string; detail: string; pos: string };
-
-const NEWTON_CHIPS: readonly NewtonChip[] = [
-  {
-    label: 'PRINCIPIA',
-    detail: 'Principia Mathematica (1687) unified celestial and terrestrial physics.',
-    pos: '-top-1 left-[52px]',
-  },
-  {
-    label: 'F = ma',
-    detail: "Second Law: net force equals mass times acceleration.",
-    pos: '-bottom-1 -left-1',
-  },
-  {
-    label: '?? = 0',
-    detail: 'Static equilibrium: all torques about the pivot cancel. Your rig, daily.',
-    pos: '-bottom-1 left-[46px]',
-  },
-];
-
-type SplashTheme = 'slate' | 'paper' | 'blueprint';
-
-function readStoredTheme(): SplashTheme | null {
-  try {
-    const v = window.localStorage.getItem('cantilever:theme');
-    return v === 'slate' || v === 'paper' || v === 'blueprint' ? v : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Copperplate Newton medallion. Fixed 68px square, so the splash layout height is stable. */
-const NewtonMedallion = ({
-  paper,
-  onInspect,
-}: {
-  paper: boolean;
-  onInspect: (detail: string | null) => void;
-}): React.JSX.Element => (
-  <div className="relative h-[68px] w-[68px] shrink-0">
-    <div
-      className="absolute inset-0 overflow-hidden rounded-full"
-      style={{
-        border: '2px solid var(--accent-brass)',
-        boxShadow:
-          'inset 0 0 0 2px var(--paper-bg), inset 0 0 0 3px var(--accent-brass), 0 2px 8px rgba(0,0,0,0.3)',
-        background: paper
-          ? 'radial-gradient(circle at 50% 42%, #F7EED6 0%, #E8DBB8 100%)'
-          : 'radial-gradient(circle at 50% 42%, rgba(224,176,79,0.42) 0%, rgba(224,176,79,0.1) 55%, rgba(8,12,20,0.9) 100%)',
-      }}
-    >
-      <img
-        src={newtonBustUrl}
-        alt="Sir Isaac Newton, copperplate engraving"
-        draggable={false}
-        className={`pointer-events-none absolute max-w-none ${paper ? 'nw-ink-paper' : ''}`}
-        style={{ left: '-31%', top: '-1%', width: '140%', height: '140%' }}
-      />
-    </div>
-    {NEWTON_CHIPS.map((chip) => (
-      <button
-        key={chip.label}
-        type="button"
-        onPointerEnter={() => onInspect(chip.detail)}
-        onPointerLeave={(e) => {
-          if (e.pointerType === 'mouse') onInspect(null);
-        }}
-        onFocus={() => onInspect(chip.detail)}
-        onBlur={() => onInspect(null)}
-        onClick={() => onInspect(chip.detail)}
-        className={`tabular-mono absolute ${chip.pos} cursor-pointer whitespace-nowrap rounded-full border px-1.5 py-px text-[8px] font-bold leading-tight tracking-wide`}
-        style={{
-          backgroundColor: 'var(--paper-surface)',
-          borderColor: 'var(--accent-brass)',
-          color: 'var(--accent-brass)',
-        }}
-      >
-        {chip.label}
-      </button>
-    ))}
-  </div>
-);
 
 export const Splash = (): React.JSX.Element => {
   const fallbackDateKey = useMemo(() => getUtcDateKey(), []);
   const [state, setState] = useState<DailyStateResponse | null>(null);
   const [swayDeg, setSwayDeg] = useState(5.5);
 
-  const storedTheme = useMemo(() => readStoredTheme(), []);
   const darkMode = useMemo(
     () =>
-      storedTheme
-        ? storedTheme !== 'paper'
-        : typeof window !== 'undefined' &&
-          window.matchMedia?.('(prefers-color-scheme: dark)').matches,
-    [storedTheme]
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-color-scheme: dark)').matches,
+    []
   );
-  const [inspected, setInspected] = useState<string | null>(null);
-
-  // Touch has no hover-out: auto-restore the subtitle after a few seconds.
-  useEffect(() => {
-    if (!inspected) return;
-    const tid = window.setTimeout(() => setInspected(null), 4500);
-    return () => window.clearTimeout(tid);
-  }, [inspected]);
 
   // Fetch this post's locked archive date & any promoted Community Pick rig
   useEffect(() => {
@@ -174,7 +79,6 @@ export const Splash = (): React.JSX.Element => {
       className={`drafting-grid flex h-screen w-screen flex-col justify-between gap-1.5 overflow-hidden p-3 sm:p-5 ${
         darkMode ? 'dark-drafting' : ''
       }`}
-      {...(storedTheme === 'blueprint' ? { 'data-theme': 'blueprint' } : {})}
     >
       {/* Top Meta Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -210,23 +114,13 @@ export const Splash = (): React.JSX.Element => {
 
       {/* Center Interactive Blueprint Preview */}
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 sm:gap-1.5">
-        <div className="flex max-w-full items-center justify-center gap-3.5 sm:gap-5">
-          <NewtonMedallion paper={!darkMode} onInspect={setInspected} />
-          <div className="min-w-0 text-left">
-            <h1 className="tabular-mono text-xl font-bold tracking-[0.26em] sm:text-3xl">
-              CANTILEVER
-            </h1>
-            <p
-              className="tabular-mono mt-0.5 h-[28px] overflow-hidden text-[10.5px] leading-[14px] sm:mt-1 sm:text-xs"
-              style={
-                inspected
-                  ? { color: 'var(--accent-brass)' }
-                  : { opacity: 0.7 }
-              }
-            >
-              {inspected ?? `${puzzle.title.toUpperCase()} ? 5 BLOCKS ? ?1.5? EQUILIBRIUM`}
-            </p>
-          </div>
+        <div className="text-center">
+          <h1 className="tabular-mono text-xl font-bold tracking-[0.26em] sm:text-3xl">
+            CANTILEVER
+          </h1>
+          <p className="tabular-mono mt-0.5 text-[10.5px] opacity-70 sm:mt-1 sm:text-xs">
+            {puzzle.title.toUpperCase()} · 5 BLOCKS · ±1.5° EQUILIBRIUM
+          </p>
         </div>
 
         <svg
