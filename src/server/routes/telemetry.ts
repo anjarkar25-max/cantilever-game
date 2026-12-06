@@ -3,6 +3,7 @@ import { telemetry } from '@devvit/analytics/server/reddit';
 import { reddit } from '@devvit/web/server';
 import type { TelemetryTipRequest } from '../../shared/api';
 import { isValidDayKey, recordTip } from '../core/insight';
+import { isMaterialType, recordTipFeed } from '../core/stats';
 
 export const telemetryRoutes = new Hono();
 
@@ -13,8 +14,13 @@ telemetryRoutes.post('/tip', async (c) => {
     if (!isValidDayKey(body.dayKey) || (body.side !== 'left' && body.side !== 'right')) {
       return c.json({ ok: false });
     }
-    const username = (await reddit.getCurrentUsername()) ?? 'anonymous';
+    const rawUsername = await reddit.getCurrentUsername();
+    const username = rawUsername ?? 'anonymous';
     const ok = await recordTip(body.dayKey, body.side, username);
+    const material = body.material;
+    if (ok && rawUsername && isMaterialType(material)) {
+      await recordTipFeed(rawUsername, material).catch(() => {});
+    }
     return c.json({ ok });
   } catch (err) {
     console.warn('Tip telemetry skipped:', err);

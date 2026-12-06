@@ -3,6 +3,7 @@ import './index.css';
 import { context, requestExpandedMode } from '@devvit/web/client';
 import React, { StrictMode, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { GlobalCounterStrip, LiveTicker } from './CommunityStats';
 import { type DailyStateResponse, getMechanicLabel, promotedRigToPuzzle } from '../shared/api';
 import { generateDailyPuzzle, getUtcDateKey } from '../shared/physics';
 
@@ -287,6 +288,7 @@ export const Splash = (): React.JSX.Element => {
             <span className="opacity-70">ARCHITECTS TODAY</span>
           </span>
         </div>
+        <GlobalCounterStrip stats={state?.globalStats} />
       </div>
       {/* Bottom Launch Action */}
       <div className="flex flex-col items-center gap-1.5">
@@ -306,6 +308,7 @@ export const Splash = (): React.JSX.Element => {
           {context.username ? `u/${context.username}` : 'ARCHITECT'} · CHASE ±0.05° GOLD · COMPARE GHOST BLUEPRINTS
         </div>
       </div>
+      <LiveTicker feed={state?.globalStats?.recentFeed} />
     </div>
   );
 };

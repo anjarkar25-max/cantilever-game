@@ -12,6 +12,7 @@ import React, {
   useState,
 } from 'react';
 import { createRoot } from 'react-dom/client';
+import { GlobalCounterStrip, LiveTicker } from './CommunityStats';
 import {
   type CommunityInsight,
   type CommunityRig,
@@ -19,6 +20,7 @@ import {
   type CreateRigResponse,
   type DailyStateResponse,
   type GhostBlueprint,
+  type GlobalStats,
   getPunchTier,
   type ListRigsResponse,
   type NextRigPreview,
@@ -72,6 +74,37 @@ import {
   NewtonIntroModal,
   type NewtonMood,
 } from './NewtonChalk';
+
+const GHOST_HINT_STORAGE_KEY = 'cantilever:ghost-hint-seen';
+
+function readGhostHintSeen(): boolean {
+  try {
+    return window.localStorage.getItem(GHOST_HINT_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markGhostHintSeen(): void {
+  try {
+    window.localStorage.setItem(GHOST_HINT_STORAGE_KEY, '1');
+  } catch {
+    // Storage can be blocked inside the iframe; in-memory state still hides the hint.
+  }
+}
+
+/** Beam-local x (metres) for the ghost silhouette: opposite the fixed pier, outside any no-build zone. */
+function getGhostHintX(puzzle: DailyPuzzle): number {
+  const load = puzzle.fixedLoads[0];
+  const loadSide = load && Math.abs(load.x - puzzle.pivotX) > 0.2 ? Math.sign(load.x - puzzle.pivotX) : 0;
+  const side = loadSide !== 0 ? -loadSide : puzzle.targetSide === 'right' ? -1 : 1;
+  const zones = puzzle.noBuildZones ?? [];
+  for (const dist of [2.2, 1.8, 2.6, 1.4, 3.0]) {
+    const x = Math.max(-4, Math.min(4, puzzle.pivotX + side * dist));
+    if (!zones.some((z) => x >= z.startX - 0.5 && x <= z.endX + 0.5)) return x;
+  }
+  return Math.max(-4, Math.min(4, puzzle.pivotX + side * 2.2));
+}
 
 const VIEW_W = 800;
 const VIEW_H = 400;
@@ -482,6 +515,21 @@ function CantileverGame(): React.JSX.Element {
   const [nextRig, setNextRig] = useState<NextRigPreview | null>(null);
   const [punchCard, setPunchCard] = useState<PunchCardSlot[]>([]);
   const [insight, setInsight] = useState<CommunityInsight | null>(null);
+  const [globalStats, setGlobalStats] = useState<GlobalStats | null>(null);
+  // First-time ghost hint: visible -> fading (200ms) -> gone. Never returns once a block is placed.
+  const [ghostHint, setGhostHint] = useState<'visible' | 'fading' | 'gone'>(() =>
+    readGhostHintSeen() ? 'gone' : 'visible'
+  );
+  const ghostHintTriggered = placed.length > 0 || drag !== null;
+  const ghostHintLatchedRef = useRef(false);
+  useEffect(() => {
+    if (!ghostHintTriggered || ghostHintLatchedRef.current) return;
+    // Latch on the first drag/drop so the hint can never come back, even if the drag is cancelled.
+    ghostHintLatchedRef.current = true;
+    markGhostHintSeen();
+    window.setTimeout(() => setGhostHint('fading'), 0);
+    window.setTimeout(() => setGhostHint('gone'), 200);
+  }, [ghostHintTriggered]);
   const [heatmapOn, setHeatmapOn] = useState(false);
   const [joinStatus, setJoinStatus] = useState<'idle' | 'joining' | 'joined' | 'error'>('idle');
   const [nowMs, setNowMs] = useState<number>(0);
@@ -710,7 +758,11 @@ function CantileverGame(): React.JSX.Element {
             setPunchCard(data.punchCard ?? []);
           }
           setInsight(data.insight ?? null);
+          if (data.globalStats) setGlobalStats(data.globalStats);
           if (data.userSolution) {
+            // A previous solve exists, so this is not a first-time player.
+            markGhostHintSeen();
+            setGhostHint('gone');
             setPercentile(data.userPercentile ?? null);
           }
         })
@@ -814,6 +866,7 @@ function CantileverGame(): React.JSX.Element {
           setFlairAwarded(data.flairAwarded ?? null);
           if (data.punchCard && dayOffsetRef.current === 0) setPunchCard(data.punchCard);
           if (data.insight) setInsight(data.insight);
+          if (data.globalStats) setGlobalStats(data.globalStats);
           setGhostMode('all');
 
           void telemetry
@@ -1159,6 +1212,7 @@ function CantileverGame(): React.JSX.Element {
                     body: JSON.stringify({
                       dayKey: curPuzzle.dateKey,
                       side: item.dir > 0 ? 'right' : 'left',
+                      material: item.block.material,
                     }),
                   }).catch(() => {});
                 }
@@ -1642,6 +1696,8 @@ function CantileverGame(): React.JSX.Element {
           percentile: percentile ?? 15,
           streak: Math.max(1, streak.current),
           medal: currentMedal,
+          usedMaterials: placed.map((b) => b.material),
+          kitMaterials: puzzle.inventory.map((item) => item.material),
           ...(duelVictory ? { duelVictory } : {}),
         }),
       });
@@ -3284,6 +3340,49 @@ function CantileverGame(): React.JSX.Element {
                 </g>
               )}
 
+              {/* First-time ghost hint: dashed brass counterweight silhouette, fades in 200ms on first touch */}
+              {ghostHint !== 'gone' && !replayActive && !studioOpen && (() => {
+                const hintSpec = MATERIALS.brass;
+                const hw = hintSpec.width * PX_PER_M;
+                const hh = hintSpec.height * PX_PER_M;
+                const hx = getGhostHintX(puzzle) * PX_PER_M;
+                return (
+                  <g
+                    pointerEvents="none"
+                    data-testid="ghost-hint"
+                    style={{ opacity: ghostHint === 'visible' ? 1 : 0, transition: 'opacity 200ms ease-out' }}
+                  >
+                    <g className="ghost-hint-pulse">
+                      <rect
+                        x={hx - hw / 2}
+                        y={-BEAM_THICKNESS_PX / 2 - hh}
+                        width={hw}
+                        height={hh}
+                        rx={3}
+                        fill="var(--accent-brass)"
+                        fillOpacity={0.14}
+                        stroke="var(--accent-brass)"
+                        strokeWidth={2.2}
+                        strokeDasharray="6 4"
+                      />
+                      <text
+                        x={hx}
+                        y={-BEAM_THICKNESS_PX / 2 - hh - 10}
+                        textAnchor="middle"
+                        className="tabular-mono"
+                        fill="var(--accent-brass)"
+                        stroke="var(--paper-bg)"
+                        strokeWidth={3}
+                        paintOrder="stroke"
+                        fontSize={15}
+                        fontWeight={700}
+                      >
+                        DROP COUNTERWEIGHT HERE →
+                      </text>
+                    </g>
+                  </g>
+                );
+              })()}
               {/* Player-Placed Blocks (or Replay Blocks during ▶ WATCH #1) */}
               {placed.map((block) => {
                 const spec = MATERIALS[block.material];
@@ -3859,6 +3958,11 @@ function CantileverGame(): React.JSX.Element {
                 </>
               ) : (
                 <>
+                  {globalStats && globalStats.recentFeed.length > 0 && (
+                    <div className="mb-2.5">
+                      <LiveTicker feed={globalStats.recentFeed} />
+                    </div>
+                  )}
                   <div className="flex items-start justify-between border-b border-current/15 pb-3">
                     <div>
                       <div className="tabular-mono text-[10px] tracking-[0.2em] opacity-60">
@@ -3962,6 +4066,11 @@ function CantileverGame(): React.JSX.Element {
                     </div>
                   )}
 
+                  {globalStats && (
+                    <div className="mb-2.5">
+                      <GlobalCounterStrip stats={globalStats} />
+                    </div>
+                  )}
                   {playMode === 'daily' && dayOffset === 0 && punchSlots.length > 0 && (
                     <PunchCardStrip slots={punchSlots} />
                   )}
@@ -4008,6 +4117,18 @@ function CantileverGame(): React.JSX.Element {
 
                   {playMode === 'daily' && (
                     <>
+                      <div className="mb-1.5 flex justify-center">
+                        <span
+                          className="tabular-mono max-w-full truncate rounded-full border px-2.5 py-0.5 text-[9.5px] font-bold tracking-[0.12em]"
+                          style={{
+                            borderColor: 'var(--accent-brass)',
+                            color: 'var(--accent-brass)',
+                            backgroundColor: 'var(--paper-surface)',
+                          }}
+                        >
+                          BEAT MY RIG · CHALLENGE THREAD
+                        </span>
+                      </div>
                       <button
                         type="button"
                         disabled={shareStatus === 'posting' || shareStatus === 'shared'}

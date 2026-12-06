@@ -13,6 +13,7 @@ import {
   GOLD_TOLERANCE_DEG,
   isMaterialInKit,
   MATERIALS,
+  type MaterialType,
   type PlacedBlock,
   resolveBlockPlacement,
   roundSnap,
@@ -51,6 +52,8 @@ import {
   readPunchCard,
   recordPunchTier,
 } from '../core/insight';
+
+import { formatMassKg, isMaterialType, readGlobalStats, recordSolveStats } from '../core/stats';
 
 type ErrorResponse = {
   status: 'error';
@@ -519,8 +522,14 @@ api.get('/state', async (c) => {
       }
     }
 
+    const globalStats = await readGlobalStats(dateKey, insight).catch((statsErr) => {
+      console.warn('Global stats unavailable:', statsErr);
+      return undefined;
+    });
+
     return c.json<DailyStateResponse>({
       type: 'state',
+      ...(globalStats ? { globalStats } : {}),
       postId,
       dateKey,
       dayNumber: puzzle.dayNumber,
@@ -646,6 +655,18 @@ api.post('/submit', async (c) => {
       } catch (insightErr) {
         console.warn('Insight/punch-card update skipped:', insightErr);
       }
+      try {
+        await recordSolveStats({
+          dateKey,
+          username: rawUsername ?? null,
+          tiltDeg: clampedTilt,
+          blocks,
+          isFirstSolveOfDay: !prevSolution,
+          wasGold: Boolean(prevSolution && prevSolution.tiltDeg <= GOLD_TOLERANCE_DEG),
+        });
+      } catch (statsErr) {
+        console.warn('Global stats update skipped:', statsErr);
+      }
     }
 
     const [streak, { percentile, rank }, community, punchCard, insight] = await Promise.all([
@@ -655,6 +676,7 @@ api.post('/submit', async (c) => {
       readPunchCard(rawUsername ?? 'anonymous'),
       readInsight(dateKey),
     ]);
+    const globalStats = await readGlobalStats(dateKey, insight).catch(() => undefined);
 
     let flairAwarded: string | undefined;
     if (isPersonalBest && rawUsername && context.subredditName && dateKey === getUtcDateKey(0)) {
@@ -663,7 +685,7 @@ api.post('/submit', async (c) => {
           ? `CANTILEVER · GOLD ${clampedTilt.toFixed(2)}°`
           : clampedTilt <= 0.25
             ? `CANTILEVER · ${clampedTilt.toFixed(2)}° Precision`
-            : `CANTILEVER · ${streak.current}D Architect`;
+            : `CANTILEVER · ${streak.current}-Day Architect`;
       try {
         await reddit.setUserFlair({
           subredditName: context.subredditName,
@@ -701,6 +723,7 @@ api.post('/submit', async (c) => {
       community,
       punchCard,
       insight,
+      ...(globalStats ? { globalStats } : {}),
       ...(flairAwarded ? { flairAwarded } : {}),
     });
   } catch (error) {
@@ -714,6 +737,36 @@ api.post('/submit', async (c) => {
     );
   }
 });
+
+function isMaterialList(value: unknown): value is MaterialType[] {
+  return Array.isArray(value) && value.every(isMaterialType);
+}
+
+/** One-line challenge tailored to the player's actual run (blocks used, Lead skipped, or default). */
+function buildChallengeHook(args: {
+  tiltDeg: number;
+  blockCount: number;
+  dayNumber: number;
+  usedMaterials: unknown;
+  kitMaterials: unknown;
+  subredditName: string | undefined;
+}): string {
+  const tilt = Number.isFinite(args.tiltDeg) ? Math.abs(args.tiltDeg) : 0;
+  const day = Math.max(1, Math.round(Number(args.dayNumber) || 1));
+  const tiltText = `${tilt.toFixed(2)}°`;
+  const goldText = tilt <= GOLD_TOLERANCE_DEG ? `${tiltText} GOLD` : tiltText;
+  const sub = (args.subredditName ?? 'CantileverGame').replace(/[^A-Za-z0-9_]/g, '') || 'CantileverGame';
+
+  if (args.blockCount >= 2 && args.blockCount <= 3) {
+    return `Beat my ${goldText} in just ${args.blockCount} blocks — can anyone balance Day #${day} with fewer?`;
+  }
+  const used = isMaterialList(args.usedMaterials) ? args.usedMaterials : null;
+  const kit = isMaterialList(args.kitMaterials) ? args.kitMaterials : null;
+  if (used && kit && kit.includes('lead') && !used.includes('lead')) {
+    return `Solved Day #${day} at ${tiltText} WITHOUT touching the ${formatMassKg(MATERIALS.lead.mass)} Lead block — your move, r/${sub}.`;
+  }
+  return `Beat my ${tiltText} solve on Day #${day} — reply with your blueprint below.`;
+}
 
 api.post('/share-comment', async (c) => {
   const { postId } = context;
@@ -748,12 +801,23 @@ api.post('/share-comment', async (c) => {
         ? `⚔️ Beat ${duel.isPar ? duel.username + ' (PAR)' : 'u/' + duel.username} by ${Math.min(duel.delta, 99).toFixed(2)}°`
         : null;
 
+    const hook = buildChallengeHook({
+      tiltDeg: body.tiltDeg,
+      blockCount: body.blockCount,
+      dayNumber: body.dayNumber,
+      usedMaterials: body.usedMaterials,
+      kitMaterials: body.kitMaterials,
+      subredditName: context.subredditName,
+    });
+
     const commentText = [
       `**CANTILEVER #${dayTag}** · *${body.title}*${medalSuffix}`,
       ``,
       `\`${levelGauge}\` **${body.tiltDeg.toFixed(2)}° tilt** · Top **${body.percentile}%**`,
       `Blocks: \`${filledBlocks}${emptyBlocks}\` (${body.blockCount}/${body.totalBlocks}) · Overhang: **+${body.overhang.toFixed(2)}m** · Streak: **${body.streak}d**`,
       ...(duelLine ? ['', duelLine] : []),
+      '',
+      `> ${hook}`,
     ].join('\n');
 
     try {

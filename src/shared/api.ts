@@ -2,6 +2,7 @@ import {
   BALANCE_TOLERANCE_DEG,
   type DailyPuzzle,
   GOLD_TOLERANCE_DEG,
+  type MaterialType,
   type ParTier,
   type PlacedBlock,
   SILVER_TOLERANCE_DEG,
@@ -101,6 +102,15 @@ export interface CommunityInsight {
   maxX: number;
 }
 
+/** Aggregate community counters + recent event ticker (served with the state/submit payloads). */
+export type GlobalStats = {
+  totalMassBalancedKg: number;
+  solvesToday: number;
+  goldRatePct: number;
+  /** Newest first, max 15 entries. */
+  recentFeed: string[];
+};
+
 export interface SubscribeResponse {
   subscribed: boolean;
 }
@@ -108,6 +118,8 @@ export interface SubscribeResponse {
 export interface TelemetryTipRequest {
   dayKey: string;
   side: 'left' | 'right';
+  /** Material of the block that tumbled (used for the subreddit ticker). */
+  material?: MaterialType;
 }
 
 export interface DailyStateResponse {
@@ -125,6 +137,7 @@ export interface DailyStateResponse {
   nextRigPreview: NextRigPreview;
   punchCard: PunchCardSlot[];
   insight: CommunityInsight | null;
+  globalStats?: GlobalStats;
 }
 
 export interface SubmitSolutionRequest {
@@ -144,6 +157,7 @@ export interface SubmitSolutionResponse {
   community: CommunitySummary;
   punchCard?: PunchCardSlot[];
   insight?: CommunityInsight | null;
+  globalStats?: GlobalStats;
   flairAwarded?: string;
 }
 
@@ -158,6 +172,9 @@ export interface ShareCommentRequest {
   percentile: number;
   streak: number;
   medal?: string;
+  /** Materials the player placed, and those available in today's kit (for the challenge hook). */
+  usedMaterials?: MaterialType[];
+  kitMaterials?: MaterialType[];
   duelVictory?: { username: string; delta: number; isPar?: boolean };
 }
 

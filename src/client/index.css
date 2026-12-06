@@ -328,3 +328,21 @@ body,
     animation: none;
   }
 }
+
+@keyframes ghostHintPulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+.ghost-hint-pulse {
+  animation: ghostHintPulse 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ghost-hint-pulse {
+    animation: none;
+  }
+}
