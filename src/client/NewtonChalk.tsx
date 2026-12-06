@@ -150,6 +150,20 @@ interface WordHitbox {
 const PORTRAIT_W = 420;
 const PORTRAIT_H = 560;
 
+/* ---- Portrait underlay + text-contrast tuning knobs ---- */
+/** Global opacity of the brass underlay drawn behind the formulas (0.38-0.45 recommended). */
+const UNDERLAY_OPACITY = 0.42;
+/** Extra per-pixel alpha multiplier inside the inner face region (eyes/nose/mouth). 1 = none. */
+const UNDERLAY_FACE_BOOST = 1.35;
+/** S-curve steepness for underlay chiaroscuro (higher = harder contrast). */
+const UNDERLAY_CONTRAST = 5.2;
+/** Unsharp-mask strength for underlay edges (pupils, lids, mouth line, curls). */
+const UNDERLAY_SHARPEN = 1.1;
+/** Formula text: minimum alpha multiplier in deep shadows (lower = darker eyes/mouth). */
+const TEXT_SHADOW_FLOOR = 0.16;
+/** Formula text: S-curve steepness mapping portrait brightness to letter alpha. */
+const TEXT_CONTRAST = 4.4;
+
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
@@ -268,6 +282,104 @@ function buildPortraitLuminance(img: HTMLImageElement | null): Float32Array {
       out[y * PORTRAIT_W + x] = clamp(v, 0, 1);
     }
   }
+  return out;
+}
+
+function sCurve(v: number, k: number): number {
+  const lo = 1 / (1 + Math.exp(k * 0.5));
+  const hi = 1 / (1 + Math.exp(-k * 0.5));
+  return clamp((1 / (1 + Math.exp(-k * (v - 0.5))) - lo) / (hi - lo), 0, 1);
+}
+
+/**
+ * Builds a warm brass/ivory duotone chiaroscuro rendition of the same portrait crop used by the
+ * formula renderer. Dark pixels are fully transparent, so no rectangular halo appears.
+ */
+function buildPortraitUnderlay(img: HTMLImageElement | null): HTMLCanvasElement | null {
+  if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return null;
+  const out = document.createElement('canvas');
+  out.width = PORTRAIT_W;
+  out.height = PORTRAIT_H;
+  const octx = out.getContext('2d', { willReadFrequently: true });
+  if (!octx) return null;
+
+  octx.drawImage(
+    img,
+    img.naturalWidth * 0.20,
+    img.naturalHeight * 0.01,
+    img.naturalWidth * 0.46,
+    img.naturalHeight * 0.63,
+    0,
+    0,
+    PORTRAIT_W,
+    PORTRAIT_H
+  );
+  const imgData = octx.getImageData(0, 0, PORTRAIT_W, PORTRAIT_H);
+  const px = imgData.data;
+  const n = PORTRAIT_W * PORTRAIT_H;
+
+  const base = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const l = (0.36 * (px[i * 4] ?? 0) + 0.54 * (px[i * 4 + 1] ?? 0) + 0.1 * (px[i * 4 + 2] ?? 0)) / 255;
+    base[i] = sCurve(l, UNDERLAY_CONTRAST);
+  }
+
+  // Separable box blur (radius 3) for the unsharp mask
+  const blur = (src: Float32Array): Float32Array => {
+    const r = 3;
+    const tmp = new Float32Array(n);
+    const dst = new Float32Array(n);
+    for (let y = 0; y < PORTRAIT_H; y++) {
+      for (let x = 0; x < PORTRAIT_W; x++) {
+        let s = 0;
+        for (let k = -r; k <= r; k++) {
+          s += src[y * PORTRAIT_W + clamp(x + k, 0, PORTRAIT_W - 1)] ?? 0;
+        }
+        tmp[y * PORTRAIT_W + x] = s / (2 * r + 1);
+      }
+    }
+    for (let y = 0; y < PORTRAIT_H; y++) {
+      for (let x = 0; x < PORTRAIT_W; x++) {
+        let s = 0;
+        for (let k = -r; k <= r; k++) {
+          s += tmp[clamp(y + k, 0, PORTRAIT_H - 1) * PORTRAIT_W + x] ?? 0;
+        }
+        dst[y * PORTRAIT_W + x] = s / (2 * r + 1);
+      }
+    }
+    return dst;
+  };
+  const soft = blur(base);
+
+  for (let y = 0; y < PORTRAIT_H; y++) {
+    const ny = y / PORTRAIT_H;
+    for (let x = 0; x < PORTRAIT_W; x++) {
+      const nx = x / PORTRAIT_W;
+      const i = y * PORTRAIT_W + x;
+      const b = base[i] ?? 0;
+      const v = clamp(b + (b - (soft[i] ?? 0)) * UNDERLAY_SHARPEN, 0, 1);
+
+      // Same anatomical mask as the formula layer, feathered to 0 at outer edges
+      const headEll = Math.hypot((nx - 0.5) / 0.45, (ny - 0.37) / 0.37);
+      const headMask = clamp((1.06 - headEll) / 0.24, 0, 1);
+      const bodyEll = Math.hypot((nx - 0.48) / 0.56, (ny - 0.94) / 0.38);
+      const bodyMask = clamp((1.05 - bodyEll) / 0.26, 0, 1);
+      const bottomFade = ny > 0.86 ? clamp((1 - ny) / 0.14, 0, 1) : 1;
+      const mask = Math.max(headMask, bodyMask) * bottomFade;
+
+      const faceDist = Math.hypot((nx - 0.53) / 0.24, (ny - 0.4) / 0.22);
+      const face = 1 + (UNDERLAY_FACE_BOOST - 1) * clamp(1 - faceDist, 0, 1);
+
+      // Dark -> fully transparent; light -> opaque
+      const a = clamp(((v - 0.1) / 0.9) * face * mask, 0, 1);
+      const p = i * 4;
+      px[p] = Math.round(120 + 126 * v);
+      px[p + 1] = Math.round(86 + 124 * v);
+      px[p + 2] = Math.round(38 + 98 * v);
+      px[p + 3] = Math.round(a * 255);
+    }
+  }
+  octx.putImageData(imgData, 0, 0);
   return out;
 }
 
@@ -535,16 +647,18 @@ function bakeTypographicPortrait(lum: Float32Array): {
     const underA = L > 0.10 ? clamp(Math.pow(L, 1.05) * 0.24, 0, 0.24) : 0;
 
     // Bright, crisp typographic strokes carrying the full highlight detail
-    const textShade = clamp(Math.pow(L, 0.56) * 1.24, 0, 1);
+    const curve = sCurve(L, TEXT_CONTRAST);
+    const textShade = TEXT_SHADOW_FLOOR + (1 - TEXT_SHADOW_FLOOR) * curve;
     const textA = letterAlpha > 0.01 ? clamp(letterAlpha * textShade, 0, 1) : 0;
 
     const finalA = textA + underA * (1 - textA);
     if (finalA <= 0.005) continue;
 
     const isGold = gAlpha > wAlpha;
-    const tR = isGold ? 252 : 254;
-    const tG = isGold ? 212 : 252;
-    const tB = isGold ? 118 : 246;
+    // Bright planes -> crisp warm ivory/gold, mid-tones lean brass
+    const tR = isGold ? 252 : Math.round(236 + 18 * curve);
+    const tG = isGold ? 212 : Math.round(212 + 40 * curve);
+    const tB = isGold ? 118 : Math.round(150 + 96 * curve);
 
     // Warm alabaster chalk tint for subtle chiaroscuro under-layer
     const uR = 228;
@@ -810,6 +924,7 @@ export function NewtonIntroModal({
       const lum = buildPortraitLuminance(img);
       const { canvas: baked, hitboxes } = bakeTypographicPortrait(lum);
       hitboxesRef.current = hitboxes;
+      const underlay = buildPortraitUnderlay(img);
 
       const startTime = performance.now();
 
@@ -839,6 +954,12 @@ export function NewtonIntroModal({
         ctx.fillRect(0, 0, PORTRAIT_W, PORTRAIT_H);
 
         // Draw baked typographic portrait clipped to scanning reveal height
+        if (revealY > 0 && underlay) {
+          ctx.save();
+          ctx.globalAlpha = UNDERLAY_OPACITY;
+          ctx.drawImage(underlay, 0, 0, PORTRAIT_W, revealY, 0, 0, PORTRAIT_W, revealY);
+          ctx.restore();
+        }
         if (revealY > 0) {
           ctx.drawImage(baked, 0, 0, PORTRAIT_W, revealY, 0, 0, PORTRAIT_W, revealY);
         }
