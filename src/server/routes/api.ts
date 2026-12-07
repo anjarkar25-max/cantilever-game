@@ -53,6 +53,14 @@ import {
   recordPunchTier,
 } from '../core/insight';
 
+import {
+  compareFeatherweight,
+  computeTotalMassKg,
+  formatFeatherBadge,
+  getEntryMassKg,
+  getNewtonVerdict,
+  isRunHazard,
+} from '../../shared/receipt';
 import { awardFlair } from '../core/flair';
 import { formatMassKg, isMaterialType, readGlobalStats, recordSolveStats } from '../core/stats';
 
@@ -89,6 +97,42 @@ function scoresKey(dateKey: string): string {
 
 function blueprintsKey(dateKey: string): string {
   return `cantilever:blueprints:${dateKey}`;
+}
+
+/** Per-player best Featherweight entry (username -> GhostBlueprint JSON). Optional, additive key. */
+function featherKey(dateKey: string): string {
+  return `cantilever:feather:${dateKey}`;
+}
+
+const SNOOVATAR_TIMEOUT_MS = 1500;
+
+/** Best-effort Snoovatar lookup. Never throws and never waits longer than the timeout. */
+async function fetchSnoovatarUrl(username: string | null | undefined): Promise<string | undefined> {
+  if (!username) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const url = await Promise.race([
+      reddit.getSnoovatarUrl(username),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), SNOOVATAR_TIMEOUT_MS);
+      }),
+    ]);
+    return typeof url === 'string' && url.startsWith('https://') ? url : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function parseGhost(raw: string | undefined): GhostBlueprint | null {
+  if (!raw) return null;
+  try {
+    const item = JSON.parse(raw) as GhostBlueprint;
+    return item && Array.isArray(item.blocks) && item.blocks.length > 0 ? item : null;
+  } catch {
+    return null;
+  }
 }
 
 function seedVersionKey(dateKey: string): string {
@@ -355,9 +399,10 @@ async function ensureSeededForDate(dateKey: string, puzzle: DailyPuzzle): Promis
 }
 
 async function loadCommunitySummary(dateKey: string): Promise<CommunitySummary> {
-  const [totalSolvers, rawMap] = await Promise.all([
+  const [totalSolvers, rawMap, featherMap] = await Promise.all([
     redis.zCard(scoresKey(dateKey)),
     redis.hGetAll(blueprintsKey(dateKey)),
+    redis.hGetAll(featherKey(dateKey)).catch((): Record<string, string> => ({})),
   ]);
 
   const parsed: GhostBlueprint[] = [];
@@ -391,11 +436,29 @@ async function loadCommunitySummary(dateKey: string): Promise<CommunitySummary> 
   const sortedByScore = [...parsed].sort((a, b) => b.score - a.score);
   const sampleGhosts = sortedByScore.slice(0, 12);
 
+  // Featherweight: best entry per player across the precision record and the feather record.
+  const featherByUser = new Map<string, GhostBlueprint>();
+  const consider = (g: GhostBlueprint): void => {
+    const cur = featherByUser.get(g.username);
+    if (!cur || compareFeatherweight(g, cur) < 0) featherByUser.set(g.username, g);
+  };
+  parsed.forEach(consider);
+  for (const raw of Object.values(featherMap)) {
+    const g = parseGhost(raw);
+    if (g) consider(g);
+  }
+  const featherweightLeaders = [...featherByUser.values()]
+    .sort(compareFeatherweight)
+    .slice(0, 12)
+    .map((g) => ({ ...g, totalMassKg: getEntryMassKg(g) }));
+
   return {
     totalSolvers,
     precisionLeader,
     wildestOverhang,
     sampleGhosts,
+    featherweightBest: featherweightLeaders[0] ?? null,
+    featherweightLeaders,
   };
 }
 
@@ -540,6 +603,7 @@ api.get('/state', async (c) => {
       userSolution,
       userPercentile,
       community,
+      featherweightBest: community.featherweightBest ?? null,
       featuredRig: activeFeaturedRig,
       nextRigPreview: buildNextRigPreview(),
       punchCard,
@@ -614,6 +678,24 @@ api.post('/submit', async (c) => {
     const elapsedSec = Math.max(1, Math.min(3600, Math.round(body.elapsedSec || 30)));
     const score = computePrecisionScore(clampedTilt, blocks.length, overhang);
 
+    const [prevRaw, prevFeatherRaw] = await Promise.all([
+      redis.hGet(blueprintsKey(dateKey), username),
+      redis.hGet(featherKey(dateKey), username).catch(() => undefined),
+    ]);
+    let prevSolution: GhostBlueprint | null = null;
+    if (prevRaw) {
+      try {
+        prevSolution = JSON.parse(prevRaw) as GhostBlueprint;
+      } catch {
+        prevSolution = null;
+      }
+    }
+    const prevFeather = parseGhost(prevFeatherRaw);
+
+    // Cached Snoovatar first; otherwise a short, failure-proof lookup that can never fail a solve.
+    const snoovatarUrl =
+      prevSolution?.snoovatarUrl ?? prevFeather?.snoovatarUrl ?? (await fetchSnoovatarUrl(rawUsername));
+
     const solution: GhostBlueprint = {
       username,
       blocks,
@@ -623,17 +705,9 @@ api.post('/submit', async (c) => {
       elapsedSec,
       score,
       isSeeded: false,
+      totalMassKg: computeTotalMassKg(blocks),
+      ...(snoovatarUrl ? { snoovatarUrl } : {}),
     };
-
-    const prevRaw = await redis.hGet(blueprintsKey(dateKey), username);
-    let prevSolution: GhostBlueprint | null = null;
-    if (prevRaw) {
-      try {
-        prevSolution = JSON.parse(prevRaw) as GhostBlueprint;
-      } catch {
-        prevSolution = null;
-      }
-    }
 
     const isPersonalBest =
       !prevSolution ||
@@ -645,6 +719,15 @@ api.post('/submit', async (c) => {
         redis.hSet(blueprintsKey(dateKey), { [username]: JSON.stringify(solution) }),
         redis.zAdd(scoresKey(dateKey), { member: username, score }),
       ]);
+    }
+
+    const bestKnownLight = prevFeather ?? prevSolution;
+    if (!bestKnownLight || compareFeatherweight(solution, bestKnownLight) < 0) {
+      try {
+        await redis.hSet(featherKey(dateKey), { [username]: JSON.stringify(solution) });
+      } catch (featherErr) {
+        console.warn('Featherweight record skipped:', featherErr);
+      }
     }
 
     if (isPersonalBest) {
@@ -707,6 +790,8 @@ api.post('/submit', async (c) => {
       type: 'submit',
       verified: true,
       solution: isPersonalBest ? solution : (prevSolution ?? solution),
+      isFeatherweightRecord: community.featherweightBest?.username === username,
+      featherweightBest: community.featherweightBest ?? null,
       percentile,
       rank,
       streak,
@@ -791,6 +876,19 @@ api.post('/share-comment', async (c) => {
         ? `⚔️ Beat ${duel.isPar ? duel.username + ' (PAR)' : 'u/' + duel.username} by ${Math.min(duel.delta, 99).toFixed(2)}°`
         : null;
 
+    const usedMaterials = isMaterialList(body.usedMaterials) ? body.usedMaterials : [];
+    const totalMassKg = computeTotalMassKg(usedMaterials.map((material) => ({ material })));
+    const isFeatherweight = body.isFeatherweightRecord === true && usedMaterials.length > 0;
+    const featherLine = isFeatherweight ? `**${formatFeatherBadge(totalMassKg)}**` : null;
+    const verdict = getNewtonVerdict({
+      tiltDeg: body.tiltDeg,
+      totalMassKg,
+      blockCount: body.blockCount,
+      hazards: Array.isArray(body.hazards) ? body.hazards.filter(isRunHazard) : [],
+      isFeatherweight,
+      droppedBlocks: Number.isFinite(body.droppedBlocks) ? Math.min(9, Number(body.droppedBlocks)) : 0,
+    });
+
     const hook = buildChallengeHook({
       tiltDeg: body.tiltDeg,
       blockCount: body.blockCount,
@@ -805,7 +903,10 @@ api.post('/share-comment', async (c) => {
       ``,
       `\`${levelGauge}\` **${body.tiltDeg.toFixed(2)}° tilt** · Top **${body.percentile}%**`,
       `Blocks: \`${filledBlocks}${emptyBlocks}\` (${body.blockCount}/${body.totalBlocks}) · Overhang: **+${body.overhang.toFixed(2)}m** · Streak: **${body.streak}d**`,
+      ...(featherLine ? [featherLine] : []),
       ...(duelLine ? ['', duelLine] : []),
+      '',
+      `> *"${verdict}"* — Sir Isaac Newton`,
       '',
       `> ${hook}`,
     ].join('\n');

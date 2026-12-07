@@ -21,6 +21,10 @@ export interface GhostBlueprint {
   isPar?: boolean;
   parTier?: ParTier;
   parLabel?: string;
+  /** Sum of placed block masses. Absent on solves stored before v0.0.30. */
+  totalMassKg?: number;
+  /** Server-cached Snoovatar image. Absent for Par Ghosts, seeded architects and older solves. */
+  snoovatarUrl?: string;
 }
 
 export interface PlayerStreak {
@@ -34,6 +38,10 @@ export interface CommunitySummary {
   precisionLeader: GhostBlueprint | null;
   wildestOverhang: GhostBlueprint | null;
   sampleGhosts: GhostBlueprint[];
+  /** Lightest rig of the day (mass, then block count, then tilt). Optional for old payloads. */
+  featherweightBest?: GhostBlueprint | null;
+  /** Top Featherweight entries, best first. */
+  featherweightLeaders?: GhostBlueprint[];
 }
 
 export interface CommunityRig {
@@ -138,6 +146,7 @@ export interface DailyStateResponse {
   punchCard: PunchCardSlot[];
   insight: CommunityInsight | null;
   globalStats?: GlobalStats;
+  featherweightBest?: GhostBlueprint | null;
 }
 
 export interface SubmitSolutionRequest {
@@ -159,6 +168,9 @@ export interface SubmitSolutionResponse {
   insight?: CommunityInsight | null;
   globalStats?: GlobalStats;
   flairAwarded?: string;
+  /** True when this player currently holds the Featherweight crown for the rig. */
+  isFeatherweightRecord?: boolean;
+  featherweightBest?: GhostBlueprint | null;
 }
 
 export interface ShareCommentRequest {
@@ -176,6 +188,10 @@ export interface ShareCommentRequest {
   usedMaterials?: MaterialType[];
   kitMaterials?: MaterialType[];
   duelVictory?: { username: string; delta: number; isPar?: boolean };
+  /** Hazards active on the rig and blocks that tumbled, used for the Newton verdict line. */
+  hazards?: string[];
+  droppedBlocks?: number;
+  isFeatherweightRecord?: boolean;
 }
 
 export interface ShareCommentResponse {

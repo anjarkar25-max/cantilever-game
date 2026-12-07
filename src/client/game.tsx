@@ -67,6 +67,14 @@ import {
   stepTumbleBody,
   type TumbleBody,
 } from '../shared/physics';
+import {
+  compareFeatherweight,
+  computeTotalMassKg,
+  formatFeatherBadge,
+  getEntryMassKg,
+  getNewtonVerdict,
+  getPuzzleHazards,
+} from '../shared/receipt';
 import { soundEngine } from './audio';
 import {
   capped,
@@ -323,6 +331,40 @@ function renderParBadge(tier: ParTier): React.JSX.Element {
   );
 }
 
+/** 24px circular Snoovatar; falls back to a brass monograph initial (Par Ghosts, old solves, load errors). */
+function PlayerAvatar({ name, url }: { name: string; url?: string | undefined }): React.JSX.Element {
+  const [failed, setFailed] = useState(false);
+  if (url && !failed) {
+    return (
+      <img
+        src={url}
+        alt=""
+        width={24}
+        height={24}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+        className="h-6 w-6 shrink-0 rounded-full border object-cover object-top"
+        style={{ borderColor: 'var(--accent-brass)' }}
+      />
+    );
+  }
+  const initial = (name.replace(/[^A-Za-z0-9]/g, '').charAt(0) || '?').toUpperCase();
+  return (
+    <span
+      aria-hidden="true"
+      className="tabular-mono flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-[10px] font-extrabold"
+      style={{
+        borderColor: 'var(--accent-brass)',
+        color: 'var(--accent-brass)',
+        backgroundColor: 'var(--paper-surface)',
+      }}
+    >
+      {initial}
+    </span>
+  );
+}
+
 function PunchStamp({ tier }: { tier: PunchTier }): React.JSX.Element {
   const base: React.CSSProperties = {
     width: 22,
@@ -567,6 +609,11 @@ function CantileverGame(): React.JSX.Element {
     isPar?: boolean;
   } | null>(null);
   const [leaderboardOpen, setLeaderboardOpen] = useState(false);
+  // v0.0.30: leaderboard crown tab, inspected ghost overlay and Featherweight holder flag
+  const [leaderboardTab, setLeaderboardTab] = useState<'precision' | 'feather'>('precision');
+  const [inspectGhost, setInspectGhost] = useState<GhostBlueprint | null>(null);
+  const [isFeatherRecord, setIsFeatherRecord] = useState(false);
+  const droppedCountRef = useRef(0);
   const [nextRig, setNextRig] = useState<NextRigPreview | null>(null);
   const [punchCard, setPunchCard] = useState<PunchCardSlot[]>([]);
   const [insight, setInsight] = useState<CommunityInsight | null>(null);
@@ -806,6 +853,9 @@ function CantileverGame(): React.JSX.Element {
     setPercentile(null);
     setRank(null);
     setFlairAwarded(null);
+    setInspectGhost(null);
+    setIsFeatherRecord(false);
+    droppedCountRef.current = 0;
     setGhostMode('off');
     setShareStatus('idle');
     setShareNote(null);
@@ -973,6 +1023,7 @@ function CantileverGame(): React.JSX.Element {
           setStreak(data.streak);
           setCommunity(data.community);
           setFlairAwarded(data.flairAwarded ?? null);
+          setIsFeatherRecord(data.isFeatherweightRecord === true);
           if (data.punchCard && dayOffsetRef.current === 0) setPunchCard(data.punchCard);
           if (data.insight) setInsight(data.insight);
           if (data.globalStats) setGlobalStats(data.globalStats);
@@ -1002,6 +1053,7 @@ function CantileverGame(): React.JSX.Element {
   // Sprint F: Play Animated Ghost Replay of #1 Precision Leader
   const startGhostReplay = useCallback((leader: GhostBlueprint) => {
     if (leader.blocks.length === 0) return;
+    setInspectGhost(null);
 
     setReplayGhost(leader);
     replayGhostRef.current = leader;
@@ -1339,7 +1391,8 @@ function CantileverGame(): React.JSX.Element {
                   4800
                 );
               }
-              setFallingBlocks((existing) => [...existing, ...spawned]);
+      droppedCountRef.current += spawned.length;
+      setFallingBlocks((existing) => [...existing, ...spawned]);
             }
           } else if (lastWarnSigRef.current || lastBrakeSigRef.current) {
             lastWarnSigRef.current = '';
@@ -1687,6 +1740,9 @@ function CantileverGame(): React.JSX.Element {
   ]);
 
   const handleReset = () => {
+    setInspectGhost(null);
+    setIsFeatherRecord(false);
+    droppedCountRef.current = 0;
     clearReplayTimers();
     setReplayActive(false);
     replayActiveRef.current = false;
@@ -1728,6 +1784,7 @@ function CantileverGame(): React.JSX.Element {
   };
 
   const beginDuel = (target: GhostBlueprint | null) => {
+    setInspectGhost(null);
     setShowReceipt(false);
     setCertifiedTiltDeg(null);
     setShareStatus('idle');
@@ -1811,6 +1868,9 @@ function CantileverGame(): React.JSX.Element {
           usedMaterials: placed.map((b) => b.material),
           kitMaterials: puzzle.inventory.map((item) => item.material),
           ...(duelVictory ? { duelVictory } : {}),
+          hazards: getPuzzleHazards(puzzle),
+          droppedBlocks: droppedCountRef.current,
+          isFeatherweightRecord: isFeatherRecord,
         }),
       });
       const data = (await res.json()) as ShareCommentResponse;
@@ -1939,6 +1999,41 @@ function CantileverGame(): React.JSX.Element {
   const newtonPar = parGhosts.find((g) => g.parTier === 'gold') ?? null;
   // #1 leader: best real/seeded Reddit solve, falling back to the NEWTON par ghost on a cold start
   const leader = community?.precisionLeader ?? (playMode === 'daily' ? newtonPar : null);
+  // Featherweight crown: older payloads/solves lack mass fields, so derive everything defensively
+  const featherRows = useMemo<GhostBlueprint[]>(() => {
+    if (community?.featherweightLeaders && community.featherweightLeaders.length > 0) {
+      return community.featherweightLeaders;
+    }
+    return [...(community?.sampleGhosts ?? [])].sort(compareFeatherweight);
+  }, [community]);
+  const featherLeader = community?.featherweightBest ?? featherRows[0] ?? null;
+  const boardRows = leaderboardTab === 'feather' ? featherRows : (community?.sampleGhosts ?? []);
+  const boardTabs: Array<{ id: 'precision' | 'feather'; label: string }> = [
+    { id: 'precision', label: 'PRECISION' },
+    { id: 'feather', label: '\u2696\uFE0F FEATHERWEIGHT' },
+  ];
+  const receiptMassKg = computeTotalMassKg(placed);
+  const newtonVerdict = getNewtonVerdict({
+    tiltDeg: receiptTilt,
+    totalMassKg: receiptMassKg,
+    blockCount: placed.length,
+    hazards: getPuzzleHazards(puzzle),
+    isFeatherweight: isFeatherRecord,
+    droppedBlocks: droppedCountRef.current,
+  });
+  /** Tap a leaderboard row (or Par Ghost) to project its exact blocks onto the live beam; tap again to clear. */
+  const toggleInspectGhost = (ghost: GhostBlueprint) => {
+    if (inspectGhost && inspectGhost.username === ghost.username) {
+      setInspectGhost(null);
+      return;
+    }
+    if (ghost.blocks.length === 0) return;
+    setInspectGhost(ghost);
+    setShowReceipt(false);
+    void telemetry
+      .interaction({ action: 'inspect_ghost', actionDetails: ghost.username })
+      .catch(() => {});
+  };
   const startLeaderReplay = () => {
     if (leader) startGhostReplay(leader);
   };
@@ -2107,6 +2202,7 @@ function CantileverGame(): React.JSX.Element {
       for (const block of dropped) delete slipTimersRef.current[block.blockId];
       placedRef.current = nextPlaced;
       setPlaced(nextPlaced);
+      droppedCountRef.current += spawned.length;
       setFallingBlocks((existing) => [...existing, ...spawned]);
       const droppedIds = new Set(dropped.map((b) => b.blockId));
       setSelectedBlockId((sel) => (sel && droppedIds.has(sel) ? null : sel));
@@ -3318,6 +3414,49 @@ function CantileverGame(): React.JSX.Element {
                 </g>
               )}
 
+              {/* Inspect Ghost: gold-blueprint projection of a leaderboard rig (visual only, no physics) */}
+              {inspectGhost && !replayActive && (
+                <g pointerEvents="none" data-testid="inspect-ghost">
+                  {inspectGhost.blocks.map((gb) => {
+                    const spec = MATERIALS[gb.material];
+                    if (!spec) return null;
+                    const w = spec.width * PX_PER_M;
+                    const h = spec.height * PX_PER_M;
+                    const x = gb.x * PX_PER_M - w / 2;
+                    const baseOffset = gb.tier === 0 ? 0 : 0.48 * PX_PER_M;
+                    const y = -BEAM_THICKNESS_PX / 2 - h - baseOffset;
+                    return (
+                      <g key={`inspect-${gb.blockId}`} transform={rideAt(gb.x * PX_PER_M)}>
+                        <rect
+                          x={x}
+                          y={y}
+                          width={w}
+                          height={h}
+                          rx={3}
+                          fill="var(--accent-gold)"
+                          fillOpacity={0.16}
+                          stroke="var(--accent-brass)"
+                          strokeOpacity={0.95}
+                          strokeDasharray="6 3"
+                          strokeWidth={1.8}
+                        />
+                        <text
+                          x={gb.x * PX_PER_M}
+                          y={y - 5}
+                          textAnchor="middle"
+                          fill="var(--accent-brass)"
+                          fontSize={8.5}
+                          fontWeight={700}
+                          className="tabular-mono"
+                        >
+                          {spec.shortLabel}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </g>
+              )}
+
               {/* Fixed Dead Loads (Bolted Concrete Piers) */}
               {puzzle.fixedLoads.map((load) => {
                 const w = load.width * PX_PER_M;
@@ -4022,6 +4161,30 @@ function CantileverGame(): React.JSX.Element {
           </div>
         )}
 
+        {/* Inspect Ghost label + tap-to-clear chip */}
+        {inspectGhost && !replayActive && (
+          <div className="absolute bottom-8 left-1/2 z-20 flex max-w-[94%] -translate-x-1/2 items-center gap-1.5 rounded-full border px-2.5 py-1 shadow-md"
+            style={{
+              borderColor: 'var(--accent-brass)',
+              color: 'var(--accent-brass)',
+              backgroundColor: 'var(--paper-surface)',
+            }}
+          >
+            <span className="tabular-mono min-w-0 truncate text-[9.5px] font-bold sm:text-[10px]">
+              GHOST: {ghostName(inspectGhost)} {'\u00B7'} {inspectGhost.tiltDeg.toFixed(2)}
+              {'\u00B0'} {'\u00B7'} {getEntryMassKg(inspectGhost).toFixed(1)} kg
+            </span>
+            <button
+              type="button"
+              onClick={() => setInspectGhost(null)}
+              className="tabular-mono shrink-0 cursor-pointer rounded border px-1.5 py-0.5 text-[9px] font-bold transition hover:opacity-90"
+              style={{ borderColor: 'var(--accent-gold)', color: 'var(--accent-gold)' }}
+            >
+              CLEAR GHOST {'\u2715'}
+            </button>
+          </div>
+        )}
+
         {/* End-State Receipt Modal (Uses Frozen certifiedTiltDeg + ▶ WATCH #1 Replay) */}
         {showReceipt && (
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
@@ -4169,12 +4332,36 @@ function CantileverGame(): React.JSX.Element {
 
                   <div className="tabular-mono mb-2.5 flex items-center justify-between rounded border border-current/15 px-3 py-1.5 text-xs">
                     <span className="opacity-70">
-                      {placed.length}/{puzzle.inventory.length} BLOCKS · {elapsedSec}s
+                      {placed.length}/{puzzle.inventory.length} BLOCKS · {receiptMassKg.toFixed(1)}kg ·{' '}
+                      {elapsedSec}s
                     </span>
                     <span className="font-bold">
                       {playMode === 'daily' && percentile
                         ? `TOP ${percentile}% · +${overhangValue.toFixed(1)}m`
                         : `OVERHANG +${overhangValue.toFixed(2)}m`}
+                    </span>
+                  </div>
+
+                  {playMode === 'daily' && isFeatherRecord && (
+                    <div
+                      className="stamp-slam tabular-mono mb-2.5 rounded border-2 px-2.5 py-1 text-center text-[11px] font-bold tracking-wide"
+                      style={{
+                        borderColor: 'var(--accent-gold)',
+                        color: 'var(--accent-gold)',
+                        backgroundColor: 'var(--paper-surface)',
+                      }}
+                    >
+                      {formatFeatherBadge(receiptMassKg)}
+                    </div>
+                  )}
+
+                  <div
+                    className="mb-2.5 rounded border border-current/15 px-2.5 py-1.5 text-center text-[11px] italic leading-snug"
+                    style={{ backgroundColor: 'var(--paper-surface)' }}
+                  >
+                    &ldquo;{newtonVerdict}&rdquo;
+                    <span className="tabular-mono ml-1 text-[9px] not-italic opacity-60">
+                      {'\u2014'} SIR ISAAC NEWTON
                     </span>
                   </div>
 
@@ -4353,6 +4540,22 @@ function CantileverGame(): React.JSX.Element {
                             </button>
                             <button
                               type="button"
+                              onClick={() => toggleInspectGhost(ghost)}
+                              aria-pressed={inspectGhost?.username === ghost.username}
+                              aria-label={`Inspect ${ghost.username} ghost on the beam`}
+                              title="Inspect: project this blueprint on the beam"
+                              className="tabular-mono cursor-pointer rounded border px-1.5 py-0.5 text-[9.5px] font-bold transition hover:opacity-90"
+                              style={{
+                                borderColor: 'var(--accent-brass)',
+                                color: 'var(--accent-brass)',
+                                backgroundColor:
+                                  inspectGhost?.username === ghost.username ? 'var(--paper-surface)' : 'transparent',
+                              }}
+                            >
+                              {inspectGhost?.username === ghost.username ? '\u2715' : '\u25CE'}
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => beginDuel(ghost)}
                               className="tabular-mono cursor-pointer rounded border px-1.5 py-0.5 text-[9.5px] font-bold transition hover:opacity-90"
                               style={{ borderColor: 'var(--accent-gold)', color: 'var(--accent-gold)' }}
@@ -4384,56 +4587,138 @@ function CantileverGame(): React.JSX.Element {
                         <span>{leaderboardOpen ? '▴' : '▾'}</span>
                       </button>
                       {leaderboardOpen && (
-                        <ul className="mt-1 max-h-72 overflow-y-auto rounded border border-current/15">
-                          {community.sampleGhosts.map((ghost, idx) => {
-                            const isSelf =
-                              Boolean(context.username) &&
-                              ghost.username.toLowerCase() === context.username?.toLowerCase();
-                            const ribbon = idx < 3 ? PODIUM_RIBBONS[idx] : undefined;
-                            return (
-                              <li key={ghost.username} className="border-b border-current/10 last:border-b-0">
+                        <div className="mt-1">
+                          <div
+                            role="tablist"
+                            aria-label="Leaderboard crown"
+                            className="tabular-mono mb-1 grid grid-cols-2 gap-1 text-[9.5px] font-bold tracking-[0.06em]"
+                          >
+                            {boardTabs.map((tab) => {
+                              const active = leaderboardTab === tab.id;
+                              return (
                                 <button
+                                  key={tab.id}
                                   type="button"
-                                  disabled={isSelf}
-                                  onClick={() => beginDuel(ghost)}
-                                  title={isSelf ? 'This is you' : `Duel u/${ghost.username}`}
-                                  className="tabular-mono group flex w-full cursor-pointer flex-col gap-0.5 px-2.5 py-1 text-left text-[10.5px] transition hover:bg-current/10 disabled:cursor-default disabled:hover:bg-transparent"
+                                  role="tab"
+                                  aria-selected={active}
+                                  onClick={() => setLeaderboardTab(tab.id)}
+                                  className="cursor-pointer truncate rounded border px-1.5 py-1 transition hover:opacity-90"
+                                  style={{
+                                    borderColor: 'var(--accent-brass)',
+                                    color: active ? '#fff' : 'var(--accent-brass)',
+                                    backgroundColor: active ? 'var(--accent-brass)' : 'transparent',
+                                  }}
                                 >
-                                  <span className="flex w-full items-center gap-2">
-                                    {ribbon ? (
-                                      <span
-                                        className="w-7 rounded-sm px-1 py-px text-center text-[8.5px] font-extrabold"
-                                        style={{ backgroundColor: ribbon.bg, color: ribbon.fg }}
-                                      >
-                                        {ribbon.label}
-                                      </span>
-                                    ) : (
-                                      <span className="w-7 text-center opacity-60">#{idx + 1}</span>
-                                    )}
-                                    <span className="min-w-0 flex-1 truncate font-semibold">
-                                      {ghostName(ghost)}
-                                    </span>
-                                    <span style={{ color: 'var(--accent-emerald)' }}>
-                                      {ghost.tiltDeg.toFixed(2)}°
-                                    </span>
-                                    <span
-                                      className="w-14 text-right text-[9.5px] font-bold opacity-55 transition group-hover:opacity-100"
-                                      style={{ color: 'var(--accent-brass)' }}
-                                    >
-                                      {isSelf ? 'YOU' : '⚔ DUEL'}
-                                    </span>
-                                  </span>
-                                  <MiniBlueprintSvg
-                                    blocks={ghost.blocks}
-                                    tiltDeg={ghost.tiltDeg}
-                                    puzzle={puzzle}
-                                    className="opacity-90"
-                                  />
+                                  {tab.label}
                                 </button>
-                              </li>
-                            );
-                          })}
-                        </ul>
+                              );
+                            })}
+                          </div>
+                          {leaderboardTab === 'feather' && featherLeader && (
+                            <div
+                              className="tabular-mono mb-1 truncate rounded border px-2 py-0.5 text-center text-[9.5px] font-bold"
+                              style={{ borderColor: 'var(--accent-gold)', color: 'var(--accent-gold)' }}
+                            >
+                              {formatFeatherBadge(getEntryMassKg(featherLeader))} · {ghostName(featherLeader)}
+                            </div>
+                          )}
+                          <ul className="max-h-72 overflow-y-auto rounded border border-current/15">
+                            {boardRows.map((ghost, idx) => {
+                              const isSelf =
+                                Boolean(context.username) &&
+                                ghost.username.toLowerCase() === context.username?.toLowerCase();
+                              const ribbon = idx < 3 ? PODIUM_RIBBONS[idx] : undefined;
+                              const massKg = getEntryMassKg(ghost);
+                              const inspecting = inspectGhost?.username === ghost.username;
+                              const holdsFeather = featherLeader?.username === ghost.username;
+                              return (
+                                <li key={ghost.username} className="border-b border-current/10 last:border-b-0">
+                                  <div className="flex items-stretch">
+                                    <button
+                                      type="button"
+                                      disabled={isSelf}
+                                      onClick={() => beginDuel(ghost)}
+                                      title={isSelf ? 'This is you' : `Duel u/${ghost.username}`}
+                                      className="tabular-mono flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 px-2 py-1 text-left text-[10.5px] transition hover:bg-current/10 disabled:cursor-default disabled:hover:bg-transparent"
+                                    >
+                                      {ribbon ? (
+                                        <span
+                                          className="w-7 shrink-0 rounded-sm px-1 py-px text-center text-[8.5px] font-extrabold"
+                                          style={{ backgroundColor: ribbon.bg, color: ribbon.fg }}
+                                        >
+                                          {ribbon.label}
+                                        </span>
+                                      ) : (
+                                        <span className="w-7 shrink-0 text-center opacity-60">#{idx + 1}</span>
+                                      )}
+                                      <PlayerAvatar
+                                        name={ghost.username}
+                                        url={ghost.isPar ? undefined : ghost.snoovatarUrl}
+                                      />
+                                      <span className="min-w-0 flex-1 truncate font-semibold">
+                                        {ghostName(ghost)}
+                                        {holdsFeather && (
+                                          <span title="Featherweight crown" className="ml-1">
+                                            {'\u2696\uFE0F'}
+                                          </span>
+                                        )}
+                                      </span>
+                                      <span
+                                        className="shrink-0 text-right"
+                                        style={{
+                                          color:
+                                            leaderboardTab === 'feather'
+                                              ? 'var(--accent-gold)'
+                                              : 'var(--accent-emerald)',
+                                        }}
+                                      >
+                                        {leaderboardTab === 'feather'
+                                          ? `${massKg.toFixed(1)}kg`
+                                          : `${ghost.tiltDeg.toFixed(2)}\u00B0`}
+                                        <span className="block text-[8.5px] opacity-60">
+                                          {leaderboardTab === 'feather'
+                                            ? `${ghost.tiltDeg.toFixed(2)}\u00B0`
+                                            : `${massKg.toFixed(1)}kg`}
+                                        </span>
+                                      </span>
+                                      <span
+                                        className="shrink-0 text-[9.5px] font-bold opacity-60"
+                                        style={{ color: 'var(--accent-brass)' }}
+                                      >
+                                        {isSelf ? 'YOU' : '\u2694'}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleInspectGhost(ghost)}
+                                      aria-pressed={inspecting}
+                                      title={inspecting ? 'Clear the ghost overlay' : 'Show this blueprint on the beam'}
+                                      className="tabular-mono w-[4.25rem] shrink-0 cursor-pointer border-l border-current/10 px-1 text-[9px] font-bold tracking-[0.04em] transition hover:bg-current/10"
+                                      style={{ color: inspecting ? 'var(--accent-gold)' : 'var(--accent-brass)' }}
+                                    >
+                                      {inspecting ? 'CLEAR \u2715' : '\u25CE INSPECT'}
+                                    </button>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleInspectGhost(ghost)}
+                                    aria-label={`Inspect ${ghostName(ghost)} blueprint`}
+                                    className={`block w-full cursor-pointer rounded-sm px-2.5 pb-1 transition hover:ring-1 hover:ring-inset hover:ring-[color:var(--accent-brass)] ${
+                                      inspecting ? 'ring-1 ring-inset ring-[color:var(--accent-gold)]' : ''
+                                    }`}
+                                  >
+                                    <MiniBlueprintSvg
+                                      blocks={ghost.blocks}
+                                      tiltDeg={ghost.tiltDeg}
+                                      puzzle={puzzle}
+                                      className="opacity-90"
+                                    />
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
                       )}
                     </div>
                   )}
